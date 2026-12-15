@@ -5,6 +5,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -61,6 +62,23 @@ export default function PhotoScanScreen() {
 
   const handleOpenLiveCamera = async () => {
     setErrorMsg(null);
+    if (Platform.OS === 'web') {
+      try {
+        const result = await ImagePicker.launchCameraAsync({
+          mediaTypes: ['images'],
+          quality: 0.85,
+        });
+        if (!result.canceled && result.assets[0]?.uri) {
+          const uri = result.assets[0].uri;
+          setImageUri(uri);
+          await runRecognition(uri);
+        }
+        return;
+      } catch {
+        setErrorMsg('瀏覽器未能直接喚起相機，請改用「從相簿上載」或下方模擬辨識範本。');
+        return;
+      }
+    }
     if (!permission?.granted) {
       const res = await requestPermission();
       if (!res.granted) {
