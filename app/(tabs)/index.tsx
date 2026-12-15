@@ -1,6 +1,12 @@
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
+  Image,
+  Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,392 +16,1088 @@ import {
 } from 'react-native';
 import { HandSpectrumView } from '@/src/components/HandSpectrumView';
 import { MahjongTile } from '@/src/components/MahjongTile';
-import {
-  ALL_FLOWER_TILES,
-  ALL_PLAY_TILES,
-  TILE_META_MAP,
-  WIND_LABELS,
-} from '@/src/constants/tiles';
+import { ALL_PLAY_TILES, TILE_META_MAP, WIND_LABELS } from '@/src/constants/tiles';
 import { THEME } from '@/src/constants/theme';
+import { createDefaultHandInput, scoreNexusHand } from '@/src/engine/nexusScorer';
 import {
   calculateWinPayout,
-  fanToMoney,
+  INSTANT_EVENT_META,
   PAYOUT_PRESETS,
 } from '@/src/engine/payoutCalculator';
-import { SIMULATION_PRESETS } from '@/src/services/photoRecognizer';
+import {
+  PhotoRecognitionResult,
+  recognizeMahjongPhoto,
+  SIMULATION_PRESETS,
+} from '@/src/services/photoRecognizer';
 import { useAppStore } from '@/src/store/AppContext';
 import {
   DingType,
-  EarlyWinType,
-  FlowerId,
-  FlowerStealType,
-  MeldType,
-  MultiWinType,
+  HandInput,
+  InstantEventType,
+  MatchRoundRecord,
   PlayerSeat,
+  ScoreResult,
   TileId,
   WindIndex,
+  WinMethod,
 } from '@/src/types/mahjong';
 
-type InputMode = 'concealed' | 'winning' | 'chi' | 'pon' | 'minkan' | 'ankan' | 'flower';
+const SEAT_WINDS = ['東位', '南位', '西位', '北位'];
 
-const INPUT_MODES: { key: InputMode; label: string; hint: string }[] = [
-  { key: 'concealed', label: '暗手牌', hint: '點擊下方麻雀加入手牌；點擊上方手牌即可移除' },
-  { key: 'winning', label: '食糊張', hint: '點擊下方麻雀設定第 17 張食糊牌（影響獨獨／對碰／暗刻判定）' },
-  { key: 'chi', label: '上 (明順)', hint: '點擊順子第一隻牌（如二萬＝一鍵加入 二三四萬 明上）' },
-  { key: 'pon', label: '碰 (明刻)', hint: '點擊任意牌一鍵加入三張明碰副露' },
-  { key: 'minkan', label: '明槓', hint: '點擊任意牌一鍵加入四張明槓副露' },
-  { key: 'ankan', label: '暗槓', hint: '點擊任意牌一鍵加入四張暗槓（不破門清）' },
-  { key: 'flower', label: '花牌', hint: '點擊春夏秋冬／梅蘭竹菊切換花牌（每款限 1 隻）' },
+type EntryTab = 'photo' | 'quick';
+
+type ReplaceTarget =
+  | { kind: 'concealed'; index: number; currentTile: TileId }
+  | { kind: 'winning'; currentTile: TileId }
+  | null;
+
+const QUICK_FAN_ADDERS: { label: string; fan: number }[] = [
+  { label: '門清 +5', fan: 5 },
+  { label: '門摸 +10', fan: 10 },
+  { label: '門叮 +15', fan: 15 },
+  { label: '三相逢 +20', fan: 20 },
+  { label: '清龍 +30', fan: 30 },
+  { label: '對對糊 +40', fan: 40 },
+  { label: '混一色 +40', fan: 40 },
+  { label: '嚦咕 +50', fan: 50 },
+  { label: '清一色 +100', fan: 100 },
 ];
 
-export default function CalculatorScreen() {
+export default function HomeScoringSystemScreen() {
   const router = useRouter();
   const {
-    handInput,
-    setHandInput,
-    resetHandInput,
-    scoreResult,
+    matchSession,
     payoutConfig,
     updatePayoutConfig,
-    matchSession,
+    setHandInput,
+    updatePlayerName,
     recordWinningHandToMatch,
+    recordQuickFanWinToMatch,
+    recordInstantEventToMatch,
+    recordDrawRoundToMatch,
+    undoLastMatchRecord,
+    startNewMatchSession,
   } = useAppStore();
 
-  const [inputMode, setInputMode] = useState<InputMode>('concealed');
-  const [showAdvancedFlags, setShowAdvancedFlags] = useState(false);
+  // Scoreboard UI states
+  const [showConfigDrawer, setShowConfigDrawer] = useState(false);
+  const [editingPlayerSeat, setEditingPlayerSeat] = useState<PlayerSeat | null>(null);
+  const [tempPlayerName, setTempPlayerName] = useState('');
+  const [toastBanner, setToastBanner] = useState<string | null>(null);
+
+  // Round Entry Mode ('photo' = 影相自動計番 [default on Page 1], 'quick' = 快速輸入番數)
+  const [entryTab, setEntryTab] = useState<EntryTab>('photo');
   const [winnerSeat, setWinnerSeat] = useState<PlayerSeat>(0);
   const [discarderSeat, setDiscarderSeat] = useState<PlayerSeat>(1);
-  const [savedBanner, setSavedBanner] = useState<string | null>(null);
 
-  // Count physical copies used for each play tile (max 4)
-  const usedTileCounts = useMemo(() => {
-    const map = new Map<TileId, number>();
-    for (const t of handInput.concealedTiles) {
-      map.set(t, (map.get(t) ?? 0) + 1);
+  // Photo Scan states (Integrated directly on Page 1!)
+  const [permission, requestPermission] = useCameraPermissions();
+  const cameraRef = useRef<CameraView | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [imageUri, setImageUri] = useState<string | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('');
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [scanResult, setScanResult] = useState<PhotoRecognitionResult | null>(null);
+  const [scanDingType, setScanDingType] = useState<DingType>('none');
+  const [replaceTarget, setReplaceTarget] = useState<ReplaceTarget>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  // Quick Fan Entry states
+  const [quickWinMethod, setQuickWinMethod] = useState<WinMethod>('zimo');
+  const [quickFanText, setQuickFanText] = useState<string>('20');
+  const [quickNote, setQuickNote] = useState<string>('');
+
+  // Instant Base Penalty actor state
+  const [instantActor, setInstantActor] = useState<PlayerSeat>(0);
+
+  const showToast = (msg: string) => {
+    setToastBanner(msg);
+    setTimeout(() => setToastBanner(null), 3500);
+  };
+
+  // ==================== PHOTO RECOGNITION HANDLERS ====================
+  const runRecognition = async (uri: string, presetOverride?: string) => {
+    setScanError(null);
+    setIsAnalyzing(true);
+    setReplaceTarget(null);
+    try {
+      const res = await recognizeMahjongPhoto(uri, presetOverride);
+      setScanResult(res);
+    } catch {
+      setScanError('牌面辨識失敗，請重新拍攝或選擇模擬範本。');
+    } finally {
+      setIsAnalyzing(false);
     }
-    if (handInput.winningTile) {
-      map.set(handInput.winningTile, (map.get(handInput.winningTile) ?? 0) + 1);
-    }
-    for (const m of handInput.melds) {
-      for (const t of m.tiles) {
-        map.set(t, (map.get(t) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [handInput.concealedTiles, handInput.winningTile, handInput.melds]);
+  };
 
-  const effectiveCount =
-    handInput.melds.length * 3 +
-    handInput.concealedTiles.length +
-    (handInput.winningTile ? 1 : 0);
-
-  const maxConcealedAllowed = Math.max(0, 16 - handInput.melds.length * 3);
-
-  const handlePickPlayTile = (tile: TileId) => {
-    const meta = TILE_META_MAP[tile];
-    const currentCopies = usedTileCounts.get(tile) ?? 0;
-
-    if (inputMode === 'winning') {
-      if (currentCopies >= 4 && handInput.winningTile !== tile) return;
-      setHandInput((prev) => ({ ...prev, winningTile: tile }));
-      return;
-    }
-
-    if (inputMode === 'concealed') {
-      if (currentCopies >= 4) return;
-      // If concealed is already at 16 - 3*melds and winningTile is empty, automatically fill winningTile!
-      if (handInput.concealedTiles.length >= maxConcealedAllowed) {
-        if (!handInput.winningTile) {
-          setHandInput((prev) => ({ ...prev, winningTile: tile }));
+  const handleOpenCamera = async () => {
+    setScanError(null);
+    if (Platform.OS === 'web') {
+      try {
+        const result = await ImagePicker.launchCameraAsync({
+          mediaTypes: ['images'],
+          quality: 0.85,
+        });
+        if (!result.canceled && result.assets[0]?.uri) {
+          const uri = result.assets[0].uri;
+          setImageUri(uri);
+          await runRecognition(uri);
         }
         return;
-      }
-      setHandInput((prev) => ({
-        ...prev,
-        concealedTiles: [...prev.concealedTiles, tile],
-      }));
-      return;
-    }
-
-    if (inputMode === 'chi') {
-      if (handInput.melds.length >= 5) return;
-      if (meta.isHonor || meta.value > 7) return;
-      const t1 = tile;
-      const t2 = `${meta.suit}${meta.value + 1}` as TileId;
-      const t3 = `${meta.suit}${meta.value + 2}` as TileId;
-      if (
-        (usedTileCounts.get(t1) ?? 0) >= 4 ||
-        (usedTileCounts.get(t2) ?? 0) >= 4 ||
-        (usedTileCounts.get(t3) ?? 0) >= 4
-      ) {
+      } catch {
+        setScanError('瀏覽器未能直接開啟鏡頭，請按「相簿選圖」或下方實戰模擬掃描。');
         return;
       }
-      if (handInput.concealedTiles.length + (handInput.melds.length + 1) * 3 > 16) return;
-      setHandInput((prev) => ({
-        ...prev,
-        melds: [
-          ...prev.melds,
-          { id: `chi_${Date.now()}`, type: 'chi', tiles: [t1, t2, t3] },
-        ],
-      }));
-      return;
     }
 
-    if (inputMode === 'pon' || inputMode === 'minkan' || inputMode === 'ankan') {
-      if (handInput.melds.length >= 5) return;
-      const needed = inputMode === 'pon' ? 3 : 4;
-      if (currentCopies + needed > 4) return;
-      if (handInput.concealedTiles.length + (handInput.melds.length + 1) * 3 > 16) return;
-      const meldType: MeldType = inputMode;
-      setHandInput((prev) => ({
-        ...prev,
-        melds: [
-          ...prev.melds,
-          {
-            id: `${meldType}_${Date.now()}`,
-            type: meldType,
-            tiles: Array(needed).fill(tile),
-          },
-        ],
-      }));
+    if (!permission?.granted) {
+      const res = await requestPermission();
+      if (!res.granted) {
+        setScanError('未獲相機權限，可改用「相簿選圖」或下方模擬掃描。');
+        return;
+      }
+    }
+    setCameraOpen(true);
+  };
+
+  const handleCaptureFromNativeCamera = async () => {
+    try {
+      if (cameraRef.current) {
+        const photo = await cameraRef.current.takePictureAsync({ quality: 0.8 });
+        setCameraOpen(false);
+        if (photo?.uri) {
+          setImageUri(photo.uri);
+          await runRecognition(photo.uri, selectedPresetId || undefined);
+          return;
+        }
+      }
+    } catch {
+      setCameraOpen(false);
+      const fallbackUri = `simulated://camera_${Date.now()}`;
+      setImageUri(fallbackUri);
+      await runRecognition(fallbackUri, selectedPresetId || SIMULATION_PRESETS[0].id);
     }
   };
 
-  const handleToggleFlower = (f: FlowerId) => {
-    setHandInput((prev) => {
-      const exists = prev.flowers.includes(f);
-      return {
-        ...prev,
-        flowers: exists ? prev.flowers.filter((x) => x !== f) : [...prev.flowers, f],
-      };
-    });
+  const handlePickGallery = async () => {
+    setScanError(null);
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.85,
+      });
+      if (!result.canceled && result.assets[0]?.uri) {
+        const uri = result.assets[0].uri;
+        setImageUri(uri);
+        await runRecognition(uri);
+      }
+    } catch {
+      setScanError('無法開啟相簿，請嘗試下方模擬掃描範本。');
+    }
   };
 
-  // Live payout preview for selected table seats
-  const liveTablePayout = useMemo(() => {
+  const handleRunPresetScan = async (presetId: string) => {
+    setSelectedPresetId(presetId);
+    const uri = `simulated://preset_${presetId}`;
+    setImageUri(uri);
+    await runRecognition(uri, presetId);
+  };
+
+  const handleReplaceScannedTile = (newTile: TileId) => {
+    if (!scanResult || !replaceTarget) return;
+    if (replaceTarget.kind === 'winning') {
+      setScanResult({ ...scanResult, winningTile: newTile });
+    } else {
+      const next = [...scanResult.concealedTiles];
+      next[replaceTarget.index] = newTile;
+      setScanResult({ ...scanResult, concealedTiles: next });
+    }
+    setReplaceTarget(null);
+  };
+
+  // Build full HandInput from scanned result synced with live table seatWind, roundWind & dealer!
+  const scannedHandInput: HandInput | null = useMemo(() => {
+    if (!scanResult) return null;
+    const seatWind = ((winnerSeat + 1) as WindIndex);
+    const winnerIsDealer = winnerSeat === matchSession.dealerSeat;
+    return {
+      ...createDefaultHandInput(),
+      concealedTiles: scanResult.concealedTiles,
+      melds: scanResult.melds,
+      winningTile: scanResult.winningTile,
+      flowers: scanResult.flowers,
+      winMethod: scanResult.suggestedWinMethod,
+      seatWind,
+      roundWind: matchSession.roundWind,
+      isDealer: winnerIsDealer,
+      dealerStreak: winnerIsDealer ? matchSession.dealerStreak : 0,
+      dingType: scanDingType,
+    };
+  }, [
+    scanResult,
+    winnerSeat,
+    matchSession.dealerSeat,
+    matchSession.dealerStreak,
+    matchSession.roundWind,
+    scanDingType,
+  ]);
+
+  const scannedScore: ScoreResult | null = useMemo(() => {
+    if (!scannedHandInput) return null;
+    return scoreNexusHand(scannedHandInput);
+  }, [scannedHandInput]);
+
+  const validDiscarder: PlayerSeat =
+    discarderSeat === winnerSeat
+      ? (((winnerSeat + 1) % 4) as PlayerSeat)
+      : discarderSeat;
+
+  const scannedPayout = useMemo(() => {
+    if (!scannedScore || !scannedHandInput) return null;
     return calculateWinPayout({
       config: payoutConfig,
-      score: scoreResult,
-      winMethod: handInput.winMethod,
+      score: scannedScore,
+      winMethod: scannedHandInput.winMethod,
       winnerSeat,
-      discarderSeat: winnerSeat === discarderSeat ? (((winnerSeat + 1) % 4) as PlayerSeat) : discarderSeat,
-      dealerSeat: handInput.isDealer ? winnerSeat : matchSession.dealerSeat,
-      dealerStreak: handInput.dealerStreak,
+      discarderSeat: validDiscarder,
+      dealerSeat: matchSession.dealerSeat,
+      dealerStreak: matchSession.dealerStreak,
     });
   }, [
     payoutConfig,
-    scoreResult,
-    handInput.winMethod,
-    handInput.isDealer,
-    handInput.dealerStreak,
+    scannedScore,
+    scannedHandInput,
     winnerSeat,
-    discarderSeat,
+    validDiscarder,
     matchSession.dealerSeat,
+    matchSession.dealerStreak,
   ]);
 
-  const singleUnitMoney = scoreResult.isValidWin
-    ? fanToMoney(scoreResult.totalFanWithDealer, payoutConfig)
-    : 0;
-
-  const handleSaveToMatch = () => {
-    if (!scoreResult.isValidWin) return;
-    const validDiscarder =
-      winnerSeat === discarderSeat
-        ? (((winnerSeat + 1) % 4) as PlayerSeat)
-        : discarderSeat;
+  const handleConfirmPhotoSettlement = () => {
+    if (!scannedHandInput || !scannedScore || !scannedScore.isValidWin || !scannedPayout) {
+      return;
+    }
     recordWinningHandToMatch({
       winnerSeat,
-      discarderSeat: handInput.winMethod === 'ron' ? validDiscarder : undefined,
+      discarderSeat: scannedHandInput.winMethod === 'ron' ? validDiscarder : undefined,
+      customHand: scannedHandInput,
+      customScore: scannedScore,
     });
-    setSavedBanner(`已存入對局戰績！${matchSession.players[winnerSeat].name} +$${liveTablePayout.totalWinnerGain}`);
-    setTimeout(() => setSavedBanner(null), 3500);
+    showToast(
+      `已入數！${matchSession.players[winnerSeat].name} +$${scannedPayout.totalWinnerGain}（已同時保存 17 張牌譜）`
+    );
   };
 
-  const activeModeMeta = INPUT_MODES.find((m) => m.key === inputMode)!;
+  const handleOpenInFullCalculator = () => {
+    if (scannedHandInput) {
+      setHandInput(scannedHandInput);
+    }
+    router.push('/(tabs)/calculator');
+  };
+
+  // ==================== QUICK FAN ENTRY PAYOUT PREVIEW ====================
+  const parsedQuickFan = Math.max(0, parseInt(quickFanText || '0', 10) || 0);
+
+  const quickPayoutPreview = useMemo(() => {
+    const dummyScore: ScoreResult = {
+      isValidWin: true,
+      structure: { kind: 'standard', label: '快速番數', melds: [] },
+      items: [],
+      handFan: parsedQuickFan,
+      dealerFan: 0,
+      totalFanWithDealer: parsedQuickFan,
+    };
+    return calculateWinPayout({
+      config: payoutConfig,
+      score: dummyScore,
+      winMethod: quickWinMethod,
+      winnerSeat,
+      discarderSeat: validDiscarder,
+      dealerSeat: matchSession.dealerSeat,
+      dealerStreak: matchSession.dealerStreak,
+    });
+  }, [
+    payoutConfig,
+    parsedQuickFan,
+    quickWinMethod,
+    winnerSeat,
+    validDiscarder,
+    matchSession.dealerSeat,
+    matchSession.dealerStreak,
+  ]);
+
+  const handleConfirmQuickSettlement = () => {
+    recordQuickFanWinToMatch({
+      winnerSeat,
+      winMethod: quickWinMethod,
+      discarderSeat: quickWinMethod === 'ron' ? validDiscarder : undefined,
+      handFan: parsedQuickFan,
+      note: quickNote,
+    });
+    showToast(
+      `已入數！${matchSession.players[winnerSeat].name} +$${quickPayoutPreview.totalWinnerGain}`
+    );
+    setQuickNote('');
+  };
+
+  const handleLoadRecordToCalc = (rec: MatchRoundRecord) => {
+    if (!rec.handSnapshot) return;
+    setHandInput(JSON.parse(JSON.stringify(rec.handSnapshot.handInput)));
+    router.push('/(tabs)/calculator');
+  };
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* 1. Live Score & Payout Summary Hero */}
-      <View style={styles.heroCard}>
-        <View style={styles.heroTopRow}>
+      {/* ==================== 1. 四家即時記分板 (LIVE SCOREBOARD) ==================== */}
+      <View style={styles.scoreboardCard}>
+        <View style={styles.rowBetween}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.heroEyebrow}>NEXUS 十六張台牌自動拆牌</Text>
-            <Text style={styles.heroStructure}>{scoreResult.structure.label}</Text>
+            <Text style={styles.eyebrow}>
+              {WIND_LABELS[matchSession.roundWind]}風圈・莊番 +{1 + 2 * matchSession.dealerStreak}番
+              {matchSession.dealerStreak > 0 ? `（連${matchSession.dealerStreak}拉莊）` : '（首莊）'}
+            </Text>
+            <Text style={styles.sessionTitle}>{matchSession.name}</Text>
           </View>
           <Pressable
-            style={styles.cameraShortcutBtn}
-            onPress={() => router.push('/(tabs)/scan')}
+            style={styles.configPillBtn}
+            onPress={() => setShowConfigDrawer((v) => !v)}
           >
-            <Text style={styles.cameraShortcutText}>影相計番</Text>
+            <Text style={styles.configPillText}>
+              ${payoutConfig.baseAmount}底 / ${payoutConfig.fanAmount}番 ▾
+            </Text>
           </Pressable>
         </View>
 
-        {scoreResult.isValidWin ? (
-          <View style={styles.heroStatsRow}>
-            <View style={styles.statBlock}>
-              <Text style={styles.statValueGold}>{scoreResult.totalFanWithDealer}</Text>
-              <Text style={styles.statUnit}>總番數</Text>
+        {/* Expandable Base & Per-Fan Settings */}
+        {showConfigDrawer && (
+          <View style={styles.configDrawer}>
+            <View style={styles.moneyInputRow}>
+              <View style={styles.moneyField}>
+                <Text style={styles.smallLabel}>底金 ($)</Text>
+                <TextInput
+                  style={styles.moneyInput}
+                  keyboardType="numeric"
+                  value={String(payoutConfig.baseAmount)}
+                  onChangeText={(t) =>
+                    updatePayoutConfig({
+                      ...payoutConfig,
+                      baseAmount: Number(t.replace(/[^0-9]/g, '')) || 0,
+                    })
+                  }
+                />
+              </View>
+              <View style={styles.moneyField}>
+                <Text style={styles.smallLabel}>每番 ($)</Text>
+                <TextInput
+                  style={styles.moneyInput}
+                  keyboardType="numeric"
+                  value={String(payoutConfig.fanAmount)}
+                  onChangeText={(t) =>
+                    updatePayoutConfig({
+                      ...payoutConfig,
+                      fanAmount: Number(t.replace(/[^0-9]/g, '')) || 0,
+                    })
+                  }
+                />
+              </View>
             </View>
-            <View style={styles.statDivider} />
-            <View style={styles.statBlock}>
-              <Text style={styles.statValue}>${singleUnitMoney}</Text>
-              <Text style={styles.statUnit}>單家連底 (${payoutConfig.baseAmount}底/${payoutConfig.fanAmount}番)</Text>
-            </View>
-            <View style={styles.statDivider} />
-            <View style={styles.statBlock}>
-              <Text style={styles.statValueJade}>+${liveTablePayout.totalWinnerGain}</Text>
-              <Text style={styles.statUnit}>
-                {handInput.winMethod === 'zimo' ? '自摸三家總收' : '出銃實收'}
-              </Text>
-            </View>
-          </View>
-        ) : (
-          <View style={styles.incompleteBox}>
-            <Text style={styles.incompleteText}>
-              {scoreResult.validationMessage}
-            </Text>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ flexGrow: 0 }}
+              contentContainerStyle={styles.presetStrip}
+            >
+              {PAYOUT_PRESETS.map((p) => {
+                const active =
+                  payoutConfig.baseAmount === p.config.baseAmount &&
+                  payoutConfig.fanAmount === p.config.fanAmount;
+                return (
+                  <Pressable
+                    key={p.label}
+                    style={[styles.presetChip, active && styles.presetChipActive]}
+                    onPress={() => updatePayoutConfig(p.config)}
+                  >
+                    <Text
+                      style={[
+                        styles.presetChipText,
+                        active && styles.presetChipTextActive,
+                      ]}
+                    >
+                      {p.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           </View>
         )}
+
+        {/* 4 Players Grid */}
+        <View style={styles.playerGrid}>
+          {matchSession.players.map((pl) => {
+            const isDealer = matchSession.dealerSeat === pl.seat;
+            const balColor =
+              pl.balance > 0 ? '#53E69D' : pl.balance < 0 ? '#FF8888' : THEME.text;
+            return (
+              <Pressable
+                key={pl.seat}
+                style={[styles.playerCard, isDealer && styles.playerCardDealer]}
+                onPress={() => {
+                  setEditingPlayerSeat(pl.seat);
+                  setTempPlayerName(pl.name);
+                }}
+              >
+                <View style={styles.rowBetween}>
+                  <Text style={styles.seatTag}>{SEAT_WINDS[pl.seat]}</Text>
+                  {isDealer && (
+                    <Text style={styles.dealerBadge}>
+                      莊{matchSession.dealerStreak > 0 ? ` 連${matchSession.dealerStreak}` : ''}
+                    </Text>
+                  )}
+                </View>
+                <Text style={styles.playerName}>{pl.name}</Text>
+                <Text style={[styles.playerBalance, { color: balColor }]}>
+                  {pl.balance >= 0 ? `+$${pl.balance}` : `-$${Math.abs(pl.balance)}`}
+                </Text>
+                <Text style={styles.renameHint}>點擊改名</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* Table Quick Utility Bar */}
+        <View style={styles.tableActionBar}>
+          <Pressable style={styles.tableUtilBtn} onPress={recordDrawRoundToMatch}>
+            <Text style={styles.tableUtilText}>臭局連莊</Text>
+          </Pressable>
+          <Pressable
+            style={[
+              styles.tableUtilBtn,
+              matchSession.records.length === 0 && { opacity: 0.4 },
+            ]}
+            disabled={matchSession.records.length === 0}
+            onPress={undoLastMatchRecord}
+          >
+            <Text style={styles.tableUtilText}>復原上筆</Text>
+          </Pressable>
+          <Pressable
+            style={styles.tableUtilBtn}
+            onPress={() => startNewMatchSession()}
+          >
+            <Text style={styles.tableUtilText}>開新雀局</Text>
+          </Pressable>
+        </View>
+
+        {toastBanner ? (
+          <View style={styles.toastBox}>
+            <Text style={styles.toastText}>{toastBanner}</Text>
+          </View>
+        ) : null}
       </View>
 
-      {/* 2. Interactive Current Hand Tray */}
+      {/* ==================== 2. 本鋪食糊計分 ＋ 影相自動計番 (INTEGRATED ON PAGE 1) ==================== */}
       <View style={styles.panel}>
-        <View style={styles.panelHeaderRow}>
-          <Text style={styles.panelTitle}>
-            當前牌面（有效張數：{effectiveCount} / 17）
-          </Text>
-          <View style={styles.rowGap}>
-            <Pressable
-              style={styles.smallGhostBtn}
-              onPress={() => {
-                const next =
-                  SIMULATION_PRESETS[Math.floor(Math.random() * SIMULATION_PRESETS.length)];
-                setHandInput((prev) => ({
-                  ...prev,
-                  concealedTiles: [...next.concealedTiles],
-                  melds: next.melds.map((m) => ({ ...m, tiles: [...m.tiles] })),
-                  winningTile: next.winningTile,
-                  flowers: [...next.flowers],
-                  winMethod: next.winMethod,
-                }));
-              }}
+        <View style={styles.rowBetween}>
+          <Text style={styles.panelTitle}>本鋪食糊計分入數</Text>
+          <Pressable
+            style={styles.manualCalcJumpBtn}
+            onPress={() => router.push('/(tabs)/calculator')}
+          >
+            <Text style={styles.manualCalcJumpText}>17 張手動執牌器 →</Text>
+          </Pressable>
+        </View>
+
+        {/* Segmented Switcher: 影相自動計番 (Default!) vs 快速輸入番數 */}
+        <View style={styles.segmentBar}>
+          <Pressable
+            style={[
+              styles.segmentBtn,
+              entryTab === 'photo' && styles.segmentBtnActive,
+            ]}
+            onPress={() => setEntryTab('photo')}
+          >
+            <Text
+              style={[
+                styles.segmentText,
+                entryTab === 'photo' && styles.segmentTextActive,
+              ]}
             >
-              <Text style={styles.smallGhostBtnText}>隨機示範</Text>
-            </Pressable>
-            <Pressable style={styles.smallDangerBtn} onPress={resetHandInput}>
-              <Text style={styles.smallDangerBtnText}>清空</Text>
-            </Pressable>
+              影相自動計番入數
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[
+              styles.segmentBtn,
+              entryTab === 'quick' && styles.segmentBtnActive,
+            ]}
+            onPress={() => setEntryTab('quick')}
+          >
+            <Text
+              style={[
+                styles.segmentText,
+                entryTab === 'quick' && styles.segmentTextActive,
+              ]}
+            >
+              快速輸入番數入數
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Winner Selection (Shared across Photo & Quick modes) */}
+        <View style={styles.fieldGroup}>
+          <Text style={styles.smallLabel}>食糊贏家（自動對應門風及莊拉）</Text>
+          <View style={styles.chipWrap}>
+            {matchSession.players.map((pl) => {
+              const active = winnerSeat === pl.seat;
+              return (
+                <Pressable
+                  key={`w_${pl.seat}`}
+                  style={[styles.playerSelectChip, active && styles.playerSelectChipActive]}
+                  onPress={() => setWinnerSeat(pl.seat)}
+                >
+                  <Text
+                    style={[
+                      styles.playerSelectText,
+                      active && styles.playerSelectTextActive,
+                    ]}
+                  >
+                    {pl.name} {matchSession.dealerSeat === pl.seat ? '(莊)' : ''}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
         </View>
 
-        {effectiveCount === 0 && handInput.flowers.length === 0 ? (
-          <View style={styles.emptyTray}>
-            <Text style={styles.emptyTrayText}>
-              請點選下方麻雀牌組裝 17 張食糊牌面，或切換至「影相計番」拍攝牌面
-            </Text>
+        {entryTab === 'photo' ? (
+          /* ---------- MODE A: 影相自動計番直接入數 ---------- */
+          <View style={styles.photoSection}>
+            {cameraOpen ? (
+              <View style={styles.cameraBox}>
+                <CameraView ref={cameraRef} style={styles.cameraView} facing="back">
+                  <View style={styles.cameraOverlay}>
+                    <View style={styles.alignmentFrame}>
+                      <Text style={styles.alignmentHint}>
+                        將 17 張食糊手牌、副露及花牌橫向置於框內
+                      </Text>
+                    </View>
+                    <View style={styles.rowBetween}>
+                      <Pressable
+                        style={styles.closeCamBtn}
+                        onPress={() => setCameraOpen(false)}
+                      >
+                        <Text style={styles.closeCamText}>關閉</Text>
+                      </Pressable>
+                      <Pressable
+                        style={styles.shutterBtn}
+                        onPress={handleCaptureFromNativeCamera}
+                      >
+                        <View style={styles.shutterInner} />
+                      </Pressable>
+                    </View>
+                  </View>
+                </CameraView>
+              </View>
+            ) : (
+              <View style={styles.photoCaptureRow}>
+                <Pressable style={styles.cameraMainBtn} onPress={handleOpenCamera}>
+                  <View style={styles.camGlyphTile}>
+                    <Text style={styles.camGlyphText}>攝</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.cameraMainTitle}>影相自動計番</Text>
+                    <Text style={styles.cameraMainSub}>拍低牌面即拆番計錢</Text>
+                  </View>
+                </Pressable>
+
+                <Pressable style={styles.albumSubBtn} onPress={handlePickGallery}>
+                  <Text style={styles.albumSubTitle}>相簿選圖</Text>
+                  <Text style={styles.albumSubHint}>上載牌面相</Text>
+                </Pressable>
+              </View>
+            )}
+
+            {scanError ? (
+              <View style={styles.errorBox}>
+                <Text style={styles.errorText}>{scanError}</Text>
+              </View>
+            ) : null}
+
+            {/* One-tap Simulated Scan Strip for quick demo / testing */}
+            <View style={styles.fieldGroup}>
+              <Text style={styles.smallLabel}>或點選實戰牌面模擬影相辨識：</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flexGrow: 0 }}
+                contentContainerStyle={styles.presetStrip}
+              >
+                {SIMULATION_PRESETS.map((p) => {
+                  const active = selectedPresetId === p.id && Boolean(scanResult);
+                  return (
+                    <Pressable
+                      key={p.id}
+                      style={[styles.simPill, active && styles.simPillActive]}
+                      onPress={() => handleRunPresetScan(p.id)}
+                    >
+                      <Text
+                        style={[
+                          styles.simPillText,
+                          active && styles.simPillTextActive,
+                        ]}
+                      >
+                        {p.title}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            {isAnalyzing && (
+              <View style={styles.loadingBox}>
+                <ActivityIndicator size="small" color={THEME.gold} />
+                <Text style={styles.loadingText}>正在辨識麻雀牌面與自動拆牌計番…</Text>
+              </View>
+            )}
+
+            {!isAnalyzing && scanResult && scannedHandInput && scannedScore && (
+              <View style={styles.scanResultBox}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.scanResultHeading}>
+                    辨識牌面（點擊任何牌張可即時執正）
+                  </Text>
+                  <Text style={styles.confTag}>
+                    信心度 {(scanResult.averageConfidence * 100).toFixed(1)}%
+                  </Text>
+                </View>
+
+                {imageUri && !imageUri.startsWith('simulated://') ? (
+                  <Image
+                    source={{ uri: imageUri }}
+                    style={styles.uploadedPhoto}
+                    resizeMode="cover"
+                  />
+                ) : null}
+
+                {/* Win Method & Ding Toggles */}
+                <View style={styles.chipWrap}>
+                  <Pressable
+                    style={[
+                      styles.smallToggle,
+                      scanResult.suggestedWinMethod === 'zimo' && styles.smallToggleActive,
+                    ]}
+                    onPress={() =>
+                      setScanResult({ ...scanResult, suggestedWinMethod: 'zimo' })
+                    }
+                  >
+                    <Text style={styles.smallToggleText}>自摸</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.smallToggle,
+                      scanResult.suggestedWinMethod === 'ron' && styles.smallToggleActive,
+                    ]}
+                    onPress={() =>
+                      setScanResult({ ...scanResult, suggestedWinMethod: 'ron' })
+                    }
+                  >
+                    <Text style={styles.smallToggleText}>出銃</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.smallToggle,
+                      scanDingType === 'ding' && styles.smallToggleGold,
+                    ]}
+                    onPress={() =>
+                      setScanDingType((d) => (d === 'ding' ? 'none' : 'ding'))
+                    }
+                  >
+                    <Text style={styles.smallToggleText}>叮牌 (5 / 門叮15)</Text>
+                  </Pressable>
+                </View>
+
+                {scanResult.suggestedWinMethod === 'ron' && (
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.smallLabel}>出銃玩家</Text>
+                    <View style={styles.chipWrap}>
+                      {matchSession.players
+                        .filter((pl) => pl.seat !== winnerSeat)
+                        .map((pl) => (
+                          <Pressable
+                            key={`sd_${pl.seat}`}
+                            style={[
+                              styles.playerSelectChip,
+                              validDiscarder === pl.seat && styles.discarderChipActive,
+                            ]}
+                            onPress={() => setDiscarderSeat(pl.seat)}
+                          >
+                            <Text style={styles.playerSelectText}>
+                              {pl.name} {matchSession.dealerSeat === pl.seat ? '(莊)' : ''}
+                            </Text>
+                          </Pressable>
+                        ))}
+                    </View>
+                  </View>
+                )}
+
+                <HandSpectrumView
+                  concealedTiles={scanResult.concealedTiles}
+                  melds={scanResult.melds}
+                  winningTile={scanResult.winningTile}
+                  flowers={scanResult.flowers}
+                  size="sm"
+                  onPressConcealedTile={(tile, idx) =>
+                    setReplaceTarget({ kind: 'concealed', index: idx, currentTile: tile })
+                  }
+                  onPressWinningTile={() =>
+                    setReplaceTarget({
+                      kind: 'winning',
+                      currentTile: scanResult.winningTile,
+                    })
+                  }
+                />
+
+                {replaceTarget && (
+                  <View style={styles.replaceDrawer}>
+                    <View style={styles.rowBetween}>
+                      <Text style={styles.replaceTitle}>
+                        替換「{TILE_META_MAP[replaceTarget.currentTile].label}」為：
+                      </Text>
+                      <Pressable onPress={() => setReplaceTarget(null)}>
+                        <Text style={styles.cancelReplaceText}>取消</Text>
+                      </Pressable>
+                    </View>
+                    <View style={styles.replaceGrid}>
+                      {ALL_PLAY_TILES.map((tm) => (
+                        <MahjongTile
+                          key={tm.id}
+                          tile={tm.id}
+                          size="xs"
+                          selected={tm.id === replaceTarget.currentTile}
+                          onPress={() => handleReplaceScannedTile(tm.id as TileId)}
+                        />
+                      ))}
+                    </View>
+                  </View>
+                )}
+
+                {/* Live NEXUS Score & 4-Player Payout Settlement */}
+                {scannedScore.isValidWin && scannedPayout ? (
+                  <View style={styles.settlementSummary}>
+                    <View style={styles.rowBetween}>
+                      <Text style={styles.structureLabel}>
+                        {scannedScore.structure.label}
+                      </Text>
+                      <Text style={styles.bigGoldFan}>
+                        牌面 {scannedScore.handFan} 番
+                        {scannedScore.dealerFan > 0 ? `（連莊共 ${scannedScore.totalFanWithDealer} 番）` : ''}
+                      </Text>
+                    </View>
+
+                    <View style={styles.chipWrap}>
+                      {scannedScore.items.map((it, idx) => (
+                        <View key={`${it.id}_${idx}`} style={styles.fanBadgePill}>
+                          <Text style={styles.fanBadgePillText}>
+                            {it.name} +{it.fan}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+
+                    <View style={styles.transferLines}>
+                      {scannedPayout.transfers.map((tr, i) => (
+                        <Text key={i} style={styles.transferText}>
+                          • {matchSession.players[tr.fromSeat].name} →{' '}
+                          {matchSession.players[tr.toSeat].name}：
+                          <Text style={styles.goldBold}> ${tr.amount} </Text>
+                          （{tr.note}）
+                        </Text>
+                      ))}
+                    </View>
+
+                    <Pressable
+                      style={styles.confirmGoldBtn}
+                      onPress={handleConfirmPhotoSettlement}
+                    >
+                      <Text style={styles.confirmGoldBtnText}>
+                        確認影相食糊入數（{matchSession.players[winnerSeat].name} +${scannedPayout.totalWinnerGain}）
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      style={styles.subLinkBtn}
+                      onPress={handleOpenInFullCalculator}
+                    >
+                      <Text style={styles.subLinkText}>
+                        送去 17 張執牌器設定更多偶然番種 →
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <View style={styles.invalidBox}>
+                    <Text style={styles.invalidText}>
+                      {scannedScore.validationMessage}（請點擊上方認錯的麻雀替換，或送去執牌器補齊）
+                    </Text>
+                    <Pressable
+                      style={styles.subLinkBtn}
+                      onPress={handleOpenInFullCalculator}
+                    >
+                      <Text style={styles.subLinkText}>送去 17 張執牌器執正 →</Text>
+                    </Pressable>
+                  </View>
+                )}
+              </View>
+            )}
           </View>
         ) : (
-          <HandSpectrumView
-            concealedTiles={handInput.concealedTiles}
-            melds={handInput.melds}
-            winningTile={handInput.winningTile}
-            flowers={handInput.flowers}
-            size="md"
-            onPressConcealedTile={(tile) => {
-              setHandInput((prev) => {
-                const idx = prev.concealedTiles.indexOf(tile);
-                if (idx < 0) return prev;
-                const copy = [...prev.concealedTiles];
-                copy.splice(idx, 1);
-                return { ...prev, concealedTiles: copy };
-              });
-            }}
-            onPressMeld={(meld) => {
-              setHandInput((prev) => ({
-                ...prev,
-                melds: prev.melds.filter((m) => m.id !== meld.id),
-              }));
-            }}
-            onPressWinningTile={() => {
-              setHandInput((prev) => ({ ...prev, winningTile: null }));
-            }}
-            onPressFlower={(f) => handleToggleFlower(f)}
-          />
+          /* ---------- MODE B: 快速番數直接入數 ---------- */
+          <View style={styles.quickSection}>
+            <View style={styles.rowBetween}>
+              <View style={styles.chipWrap}>
+                <Pressable
+                  style={[
+                    styles.smallToggle,
+                    quickWinMethod === 'zimo' && styles.smallToggleActive,
+                  ]}
+                  onPress={() => setQuickWinMethod('zimo')}
+                >
+                  <Text style={styles.smallToggleText}>自摸（三家付）</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.smallToggle,
+                    quickWinMethod === 'ron' && styles.smallToggleActive,
+                  ]}
+                  onPress={() => setQuickWinMethod('ron')}
+                >
+                  <Text style={styles.smallToggleText}>出銃（單家付）</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {quickWinMethod === 'ron' && (
+              <View style={styles.fieldGroup}>
+                <Text style={styles.smallLabel}>出銃玩家</Text>
+                <View style={styles.chipWrap}>
+                  {matchSession.players
+                    .filter((pl) => pl.seat !== winnerSeat)
+                    .map((pl) => (
+                      <Pressable
+                        key={`qd_${pl.seat}`}
+                        style={[
+                          styles.playerSelectChip,
+                          validDiscarder === pl.seat && styles.discarderChipActive,
+                        ]}
+                        onPress={() => setDiscarderSeat(pl.seat)}
+                      >
+                        <Text style={styles.playerSelectText}>
+                          {pl.name} {matchSession.dealerSeat === pl.seat ? '(莊)' : ''}
+                        </Text>
+                      </Pressable>
+                    ))}
+                </View>
+              </View>
+            )}
+
+            <View style={styles.quickInputsRow}>
+              <View style={{ width: 120, gap: 4 }}>
+                <Text style={styles.smallLabel}>牌面番數（不含莊）</Text>
+                <TextInput
+                  style={styles.fanBigInput}
+                  keyboardType="numeric"
+                  value={quickFanText}
+                  onChangeText={(t) => setQuickFanText(t.replace(/[^0-9]/g, ''))}
+                />
+              </View>
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={styles.smallLabel}>備註番種（選填）</Text>
+                <TextInput
+                  style={styles.noteInput}
+                  placeholder="例如：混一色對對糊"
+                  placeholderTextColor={THEME.textSubtle}
+                  value={quickNote}
+                  onChangeText={setQuickNote}
+                />
+              </View>
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.smallLabel}>點擊常用番種快速累加：</Text>
+                <Pressable onPress={() => { setQuickFanText('0'); setQuickNote(''); }}>
+                  <Text style={styles.clearQuickText}>歸零重計</Text>
+                </Pressable>
+              </View>
+              <View style={styles.chipWrap}>
+                {QUICK_FAN_ADDERS.map((adder) => (
+                  <Pressable
+                    key={adder.label}
+                    style={styles.adderChip}
+                    onPress={() => {
+                      setQuickFanText(String(parsedQuickFan + adder.fan));
+                      const tagName = adder.label.split(' ')[0];
+                      setQuickNote((prev) =>
+                        prev ? `${prev}・${tagName}` : tagName
+                      );
+                    }}
+                  >
+                    <Text style={styles.adderChipText}>{adder.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+
+            <View style={styles.settlementSummary}>
+              <View style={styles.transferLines}>
+                {quickPayoutPreview.transfers.map((tr, i) => (
+                  <Text key={i} style={styles.transferText}>
+                    • {matchSession.players[tr.fromSeat].name} →{' '}
+                    {matchSession.players[tr.toSeat].name}：
+                    <Text style={styles.goldBold}> ${tr.amount} </Text>
+                    （{tr.note}）
+                  </Text>
+                ))}
+              </View>
+              <Pressable
+                style={styles.confirmGoldBtn}
+                onPress={handleConfirmQuickSettlement}
+              >
+                <Text style={styles.confirmGoldBtnText}>
+                  確認快速食糊入數（{matchSession.players[winnerSeat].name} +${quickPayoutPreview.totalWinnerGain}）
+                </Text>
+              </Pressable>
+            </View>
+          </View>
         )}
-        <Text style={styles.microHint}>提示：點擊上方任何已選手牌、副露、食糊張或花牌即可將其移除</Text>
       </View>
 
-      {/* 3. Tile Keyboard & Meld Input Picker */}
+      {/* ==================== 3. 即時底數獎罰快捷面板 ==================== */}
       <View style={styles.panel}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.modeStrip}
-        >
-          {INPUT_MODES.map((m) => {
-            const active = inputMode === m.key;
+        <Text style={styles.panelTitle}>
+          即時底數獎罰（暗槓・圍骰・追三・追四｜每底 ${payoutConfig.baseAmount}）
+        </Text>
+        <View style={styles.chipWrap}>
+          {matchSession.players.map((pl) => (
+            <Pressable
+              key={`ia_${pl.seat}`}
+              style={[
+                styles.playerSelectChip,
+                instantActor === pl.seat && styles.playerSelectChipActive,
+              ]}
+              onPress={() => setInstantActor(pl.seat)}
+            >
+              <Text
+                style={[
+                  styles.playerSelectText,
+                  instantActor === pl.seat && styles.playerSelectTextActive,
+                ]}
+              >
+                當事人：{pl.name}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+
+        <View style={styles.instantGrid}>
+          {(
+            [
+              'ankan',
+              'weisai',
+              'zhuisan',
+              'zhuisi_terminal',
+              'zhuisi_middle',
+            ] as InstantEventType[]
+          ).map((evKey) => {
+            const meta = INSTANT_EVENT_META[evKey];
+            const isReward = meta.signedBasePerOpponent > 0;
+            const totalEffect =
+              meta.signedBasePerOpponent * 3 * payoutConfig.baseAmount;
             return (
               <Pressable
-                key={m.key}
-                style={[styles.modeChip, active && styles.modeChipActive]}
-                onPress={() => setInputMode(m.key)}
+                key={evKey}
+                style={[
+                  styles.instantBtn,
+                  isReward ? styles.instantRewardBtn : styles.instantPenaltyBtn,
+                ]}
+                onPress={() => {
+                  recordInstantEventToMatch(evKey, instantActor);
+                  showToast(
+                    `已記錄：${matchSession.players[instantActor].name} ${meta.title}（${totalEffect >= 0 ? `+$${totalEffect}` : `-$${Math.abs(totalEffect)}`}）`
+                  );
+                }}
               >
-                <Text style={[styles.modeChipText, active && styles.modeChipTextActive]}>
-                  {m.label}
+                <Text style={styles.instantBtnTitle}>{meta.title}</Text>
+                <Text style={styles.instantBtnSub}>
+                  {meta.ruleText}（{totalEffect >= 0 ? `+$${totalEffect}` : `-$${Math.abs(totalEffect)}`}）
                 </Text>
               </Pressable>
             );
           })}
-        </ScrollView>
-        <Text style={styles.modeHint}>{activeModeMeta.hint}</Text>
+        </View>
+      </View>
 
-        {inputMode === 'flower' ? (
-          <View style={styles.keyboardSection}>
-            <Text style={styles.suitHeading}>四季（春夏秋冬 1–4）及 四君子（梅蘭竹菊 1–4）</Text>
-            <View style={styles.tileWrapRow}>
-              {ALL_FLOWER_TILES.map((fm) => {
-                const fid = fm.id as FlowerId;
-                const selected = handInput.flowers.includes(fid);
-                return (
-                  <MahjongTile
-                    key={fid}
-                    tile={fid}
-                    size="md"
-                    selected={selected}
-                    badgeText={selected ? '已選' : undefined}
-                    onPress={() => handleToggleFlower(fid)}
-                  />
-                );
-              })}
-            </View>
-          </View>
+      {/* ==================== 4. 本場即時對局流水與牌譜 ==================== */}
+      <View style={styles.panel}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.panelTitle}>
+            本場對局流水（共 {matchSession.records.length} 筆）
+          </Text>
+          <Pressable onPress={() => router.push('/(tabs)/records')}>
+            <Text style={styles.manualCalcJumpText}>查看完整統計 →</Text>
+          </Pressable>
+        </View>
+
+        {matchSession.records.length === 0 ? (
+          <Text style={styles.emptyFeedText}>
+            開局準備就緒！上方可用「影相自動計番」或「快速輸入番數」記錄第一鋪食糊。
+          </Text>
         ) : (
-          <View style={styles.keyboardGrid}>
-            {[
-              { title: '萬子', filter: (s: string) => s === 'm' },
-              { title: '筒子', filter: (s: string) => s === 'p' },
-              { title: '索子', filter: (s: string) => s === 's' },
-              { title: '番子（風牌・三元牌）', filter: (s: string) => s === 'w' || s === 'd' },
-            ].map((group) => (
-              <View key={group.title} style={styles.suitRowBlock}>
-                <Text style={styles.suitHeading}>{group.title}</Text>
-                <View style={styles.tileWrapRow}>
-                  {ALL_PLAY_TILES.filter((t) => group.filter(t.suit)).map((tm) => {
-                    const tid = tm.id as TileId;
-                    const used = usedTileCounts.get(tid) ?? 0;
-                    const invalidChi = inputMode === 'chi' && (tm.isHonor || tm.value > 7);
-                    const neededCopies =
-                      inputMode === 'pon' ? 3 : inputMode === 'minkan' || inputMode === 'ankan' ? 4 : 1;
-                    const disabled = invalidChi || used + neededCopies > 4;
+          <View style={styles.feedList}>
+            {matchSession.records.slice(0, 8).map((rec) => (
+              <View key={rec.id} style={styles.feedCard}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.feedTitle}>{rec.title}</Text>
+                  <Text style={styles.feedTime}>
+                    {WIND_LABELS[rec.roundWind]}圈・
+                    {new Date(rec.timestamp).toLocaleTimeString('zh-HK', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </Text>
+                </View>
+                <Text style={styles.feedSubtitle}>{rec.subtitle}</Text>
+
+                {rec.handSnapshot && (
+                  <View style={styles.feedSpectrumBox}>
+                    <HandSpectrumView
+                      concealedTiles={rec.handSnapshot.handInput.concealedTiles}
+                      melds={rec.handSnapshot.handInput.melds}
+                      winningTile={rec.handSnapshot.handInput.winningTile}
+                      flowers={rec.handSnapshot.handInput.flowers}
+                      size="xs"
+                    />
+                    <Pressable
+                      style={styles.reloadMiniBtn}
+                      onPress={() => handleLoadRecordToCalc(rec)}
+                    >
+                      <Text style={styles.reloadMiniText}>於執牌器重溫 →</Text>
+                    </Pressable>
+                  </View>
+                )}
+
+                <View style={styles.deltaBar}>
+                  {matchSession.players.map((pl, idx) => {
+                    const d = rec.deltas[idx];
+                    const col =
+                      d > 0 ? '#53E69D' : d < 0 ? '#FF8888' : THEME.textSubtle;
                     return (
-                      <MahjongTile
-                        key={tid}
-                        tile={tid}
-                        size="sm"
-                        disabled={disabled}
-                        badgeText={used > 0 ? `${4 - used}` : undefined}
-                        onPress={() => handlePickPlayTile(tid)}
-                      />
+                      <View key={pl.seat} style={styles.deltaCell}>
+                        <Text style={styles.deltaName}>{pl.name}</Text>
+                        <Text style={[styles.deltaVal, { color: col }]}>
+                          {d > 0 ? `+$${d}` : d < 0 ? `-$${Math.abs(d)}` : '$0'}
+                        </Text>
+                      </View>
                     );
                   })}
                 </View>
@@ -405,453 +1107,51 @@ export default function CalculatorScreen() {
         )}
       </View>
 
-      {/* 4. Table Context & Situational Toggles */}
-      <View style={styles.panel}>
-        <View style={styles.panelHeaderRow}>
-          <Text style={styles.panelTitle}>食糊方式・風位・檯面狀態</Text>
-          <Pressable
-            style={styles.smallGhostBtn}
-            onPress={() => setShowAdvancedFlags((v) => !v)}
-          >
-            <Text style={styles.smallGhostBtnText}>
-              {showAdvancedFlags ? '收起進階番種' : '更多偶然番種'}
+      {/* Rename Player Modal */}
+      <Modal
+        visible={editingPlayerSeat !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingPlayerSeat(null)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setEditingPlayerSeat(null)}
+        >
+          <Pressable style={styles.modalBox} onPress={(e) => e.stopPropagation()}>
+            <Text style={styles.panelTitle}>
+              更改{editingPlayerSeat !== null ? SEAT_WINDS[editingPlayerSeat] : ''}玩家名稱
             </Text>
-          </Pressable>
-        </View>
-
-        {/* Win Method & Dealer */}
-        <View style={styles.controlGroup}>
-          <Text style={styles.controlLabel}>食糊／莊家</Text>
-          <View style={styles.chipWrap}>
-            <Pressable
-              style={[styles.toggleChip, handInput.winMethod === 'zimo' && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, winMethod: 'zimo' }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.winMethod === 'zimo' && styles.toggleChipTextActive]}>
-                自摸
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.toggleChip, handInput.winMethod === 'ron' && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, winMethod: 'ron' }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.winMethod === 'ron' && styles.toggleChipTextActive]}>
-                出銃食糊
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.toggleChip, handInput.isDealer && styles.toggleChipActive]}
-              onPress={() =>
-                setHandInput((p) => ({
-                  ...p,
-                  isDealer: !p.isDealer,
-                  dealerStreak: !p.isDealer ? p.dealerStreak : 0,
-                }))
-              }
-            >
-              <Text style={[styles.toggleChipText, handInput.isDealer && styles.toggleChipTextActive]}>
-                莊家 (+1)
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-
-        {/* 连莊 / 拉莊 1+2n */}
-        <View style={styles.controlGroup}>
-          <Text style={styles.controlLabel}>拉莊連莊 n（1 + 2n 番）</Text>
-          <View style={styles.chipWrap}>
-            {[0, 1, 2, 3, 4, 5].map((n) => {
-              const active = handInput.dealerStreak === n && (n > 0 || handInput.isDealer);
-              return (
-                <Pressable
-                  key={`streak_${n}`}
-                  style={[styles.toggleChip, active && styles.toggleChipActive]}
-                  onPress={() =>
-                    setHandInput((p) => ({
-                      ...p,
-                      isDealer: n > 0 ? true : p.isDealer,
-                      dealerStreak: n,
-                    }))
-                  }
-                >
-                  <Text style={[styles.toggleChipText, active && styles.toggleChipTextActive]}>
-                    {n === 0 ? '首莊 (1番)' : `連${n} (${1 + 2 * n}番)`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        {/* Seat Wind & Round Wind */}
-        <View style={styles.twoColRow}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.controlLabel}>門風（正字／正花位）</Text>
-            <View style={styles.chipWrap}>
-              {([1, 2, 3, 4] as WindIndex[]).map((w) => (
-                <Pressable
-                  key={`sw_${w}`}
-                  style={[styles.toggleChip, handInput.seatWind === w && styles.toggleChipActive]}
-                  onPress={() => setHandInput((p) => ({ ...p, seatWind: w }))}
-                >
-                  <Text style={[styles.toggleChipText, handInput.seatWind === w && styles.toggleChipTextActive]}>
-                    {WIND_LABELS[w]}{w}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.controlLabel}>圈風</Text>
-            <View style={styles.chipWrap}>
-              {([1, 2, 3, 4] as WindIndex[]).map((w) => (
-                <Pressable
-                  key={`rw_${w}`}
-                  style={[styles.toggleChip, handInput.roundWind === w && styles.toggleChipActive]}
-                  onPress={() => setHandInput((p) => ({ ...p, roundWind: w }))}
-                >
-                  <Text style={[styles.toggleChipText, handInput.roundWind === w && styles.toggleChipTextActive]}>
-                    {WIND_LABELS[w]}圈
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        </View>
-
-        {/* Ding declarations */}
-        <View style={styles.controlGroup}>
-          <Text style={styles.controlLabel}>叮牌狀態</Text>
-          <View style={styles.chipWrap}>
-            {(
-              [
-                ['none', '無叮'],
-                ['ding', '叮 (5 / 門叮15)'],
-                ['tian_ding', '天叮 (60)'],
-                ['di_ding', '地叮 (40)'],
-              ] as [DingType, string][]
-            ).map(([k, label]) => (
+            <TextInput
+              style={styles.modalInput}
+              value={tempPlayerName}
+              onChangeText={setTempPlayerName}
+              placeholder="輸入玩家名稱"
+              placeholderTextColor={THEME.textSubtle}
+              autoFocus
+            />
+            <View style={styles.modalActions}>
               <Pressable
-                key={k}
-                style={[styles.toggleChip, handInput.dingType === k && styles.toggleChipActive]}
-                onPress={() => setHandInput((p) => ({ ...p, dingType: k }))}
+                style={styles.tableUtilBtn}
+                onPress={() => setEditingPlayerSeat(null)}
               >
-                <Text style={[styles.toggleChipText, handInput.dingType === k && styles.toggleChipTextActive]}>
-                  {label}
-                </Text>
+                <Text style={styles.tableUtilText}>取消</Text>
               </Pressable>
-            ))}
-            {handInput.dingType !== 'none' && (
-              <>
-                <Pressable
-                  style={[styles.toggleChip, handInput.isJiShi && styles.toggleChipActive]}
-                  onPress={() => setHandInput((p) => ({ ...p, isJiShi: !p.isJiShi }))}
-                >
-                  <Text style={[styles.toggleChipText, handInput.isJiShi && styles.toggleChipTextActive]}>
-                    即食 (+5)
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[styles.toggleChip, handInput.isDingTong && styles.toggleChipActive]}
-                  onPress={() => setHandInput((p) => ({ ...p, isDingTong: !p.isDingTong }))}
-                >
-                  <Text style={[styles.toggleChipText, handInput.isDingTong && styles.toggleChipTextActive]}>
-                    叮統 (+5)
-                  </Text>
-                </Pressable>
-              </>
-            )}
-          </View>
-        </View>
-
-        {/* Common situational flags */}
-        <View style={styles.controlGroup}>
-          <Text style={styles.controlLabel}>常見偶然狀態</Text>
-          <View style={styles.chipWrap}>
-            <Pressable
-              style={[styles.toggleChip, handInput.isHaidi && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, isHaidi: !p.isHaidi }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.isHaidi && styles.toggleChipTextActive]}>
-                海底 (+10)
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.toggleChip, handInput.isHuaMo && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, isHuaMo: !p.isHuaMo, winMethod: !p.isHuaMo ? 'zimo' : p.winMethod }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.isHuaMo && styles.toggleChipTextActive]}>
-                花摸 (+5)
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.toggleChip, handInput.isGangMo && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, isGangMo: !p.isGangMo, winMethod: !p.isGangMo ? 'zimo' : p.winMethod }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.isGangMo && styles.toggleChipTextActive]}>
-                槓摸 (+5)
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.toggleChip, handInput.isQiangGang && styles.toggleChipActive]}
-              onPress={() => setHandInput((p) => ({ ...p, isQiangGang: !p.isQiangGang, winMethod: !p.isQiangGang ? 'ron' : p.winMethod }))}
-            >
-              <Text style={[styles.toggleChipText, handInput.isQiangGang && styles.toggleChipTextActive]}>
-                搶槓 (+10)
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-
-        {showAdvancedFlags && (
-          <View style={styles.advancedBox}>
-            {/* Tail combo 5*2^n */}
-            <View style={styles.controlGroup}>
-              <Text style={styles.controlLabel}>尾牌連摸（5 × 2^n）</Text>
-              <View style={styles.chipWrap}>
-                {[0, 1, 2, 3].map((n) => (
-                  <Pressable
-                    key={`tail_${n}`}
-                    style={[styles.toggleChip, handInput.tailComboCount === n && styles.toggleChipActive]}
-                    onPress={() => setHandInput((p) => ({ ...p, tailComboCount: n }))}
-                  >
-                    <Text style={[styles.toggleChipText, handInput.tailComboCount === n && styles.toggleChipTextActive]}>
-                      {n === 0 ? '無連摸' : `連摸n=${n} (${5 * Math.pow(2, n)}番)`}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-
-            {/* Early win */}
-            <View style={styles.controlGroup}>
-              <Text style={styles.controlLabel}>天地人糊・速度番</Text>
-              <View style={styles.chipWrap}>
-                {(
-                  [
-                    ['none', '一般巡數'],
-                    ['tian_di', '天/地糊 (120)'],
-                    ['ren', '人糊 (80)'],
-                    ['within4', '四子內 (60)'],
-                    ['within7', '七子內 (30)'],
-                    ['within10', '十子內 (15)'],
-                  ] as [EarlyWinType, string][]
-                ).map(([k, label]) => (
-                  <Pressable
-                    key={k}
-                    style={[styles.toggleChip, handInput.earlyWin === k && styles.toggleChipActive]}
-                    onPress={() => setHandInput((p) => ({ ...p, earlyWin: k }))}
-                  >
-                    <Text style={[styles.toggleChipText, handInput.earlyWin === k && styles.toggleChipTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-
-            {/* Multi-win & Flower steal */}
-            <View style={styles.controlGroup}>
-              <Text style={styles.controlLabel}>一炮多響／反響</Text>
-              <View style={styles.chipWrap}>
-                {(
-                  [
-                    ['none', '單家食糊'],
-                    ['double', '雙響 (5)'],
-                    ['triple', '三響 (10)'],
-                    ['rev_double', '反雙響 (10)'],
-                    ['rev_triple', '反三響 (20)'],
-                  ] as [MultiWinType, string][]
-                ).map(([k, label]) => (
-                  <Pressable
-                    key={k}
-                    style={[styles.toggleChip, handInput.multiWin === k && styles.toggleChipActive]}
-                    onPress={() => setHandInput((p) => ({ ...p, multiWin: k }))}
-                  >
-                    <Text style={[styles.toggleChipText, handInput.multiWin === k && styles.toggleChipTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-
-            <View style={styles.controlGroup}>
-              <Text style={styles.controlLabel}>搶花／八仙過海</Text>
-              <View style={styles.chipWrap}>
-                {(
-                  [
-                    ['none', '無搶花'],
-                    ['7steal1', '7搶1 (50)'],
-                    ['1steal7', '1搶7 (25)'],
-                    ['8immortals', '八仙過海 (100)'],
-                  ] as [FlowerStealType, string][]
-                ).map(([k, label]) => (
-                  <Pressable
-                    key={k}
-                    style={[styles.toggleChip, handInput.flowerSteal === k && styles.toggleChipActive]}
-                    onPress={() => setHandInput((p) => ({ ...p, flowerSteal: k }))}
-                  >
-                    <Text style={[styles.toggleChipText, handInput.flowerSteal === k && styles.toggleChipTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-          </View>
-        )}
-      </View>
-
-      {/* 5. Detailed NEXUS Fan Breakdown & Money Calculator */}
-      <View style={styles.panel}>
-        <Text style={styles.panelTitle}>NEXUS 番數明細與銀碼結算</Text>
-
-        {/* Base & Per-Fan inputs */}
-        <View style={styles.moneyConfigBox}>
-          <View style={styles.moneyInputsRow}>
-            <View style={styles.moneyField}>
-              <Text style={styles.moneyFieldLabel}>底金 ($)</Text>
-              <TextInput
-                style={styles.moneyInput}
-                keyboardType="numeric"
-                value={String(payoutConfig.baseAmount)}
-                onChangeText={(txt) =>
-                  updatePayoutConfig({
-                    ...payoutConfig,
-                    baseAmount: Number(txt.replace(/[^0-9]/g, '')) || 0,
-                  })
-                }
-              />
-            </View>
-            <View style={styles.moneyField}>
-              <Text style={styles.moneyFieldLabel}>每番 ($)</Text>
-              <TextInput
-                style={styles.moneyInput}
-                keyboardType="numeric"
-                value={String(payoutConfig.fanAmount)}
-                onChangeText={(txt) =>
-                  updatePayoutConfig({
-                    ...payoutConfig,
-                    fanAmount: Number(txt.replace(/[^0-9]/g, '')) || 0,
-                  })
-                }
-              />
-            </View>
-          </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.presetRow}>
-            {PAYOUT_PRESETS.map((p) => {
-              const active =
-                payoutConfig.baseAmount === p.config.baseAmount &&
-                payoutConfig.fanAmount === p.config.fanAmount;
-              return (
-                <Pressable
-                  key={p.label}
-                  style={[styles.presetPill, active && styles.presetPillActive]}
-                  onPress={() => updatePayoutConfig(p.config)}
-                >
-                  <Text style={[styles.presetPillText, active && styles.presetPillTextActive]}>
-                    {p.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-
-        {scoreResult.isValidWin ? (
-          <>
-            <View style={styles.fanList}>
-              {scoreResult.items.map((item, idx) => (
-                <View key={`${item.id}_${idx}`} style={styles.fanRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.fanName}>{item.name}</Text>
-                    <Text style={styles.fanReason}>{item.reason}</Text>
-                  </View>
-                  <Text style={styles.fanValueBadge}>+{item.fan} 番</Text>
-                </View>
-              ))}
-              <View style={styles.fanTotalRow}>
-                <Text style={styles.fanTotalLabel}>合計總番數</Text>
-                <Text style={styles.fanTotalValue}>{scoreResult.totalFanWithDealer} 番</Text>
-              </View>
-            </View>
-
-            {/* Record into active 4-player match */}
-            <View style={styles.recordMatchBox}>
-              <Text style={styles.recordBoxTitle}>一鍵記落四家對局並儲存牌譜</Text>
-              <View style={styles.controlGroup}>
-                <Text style={styles.controlLabel}>食糊玩家</Text>
-                <View style={styles.chipWrap}>
-                  {matchSession.players.map((pl) => (
-                    <Pressable
-                      key={`win_${pl.seat}`}
-                      style={[styles.toggleChip, winnerSeat === pl.seat && styles.toggleChipActive]}
-                      onPress={() => setWinnerSeat(pl.seat)}
-                    >
-                      <Text style={[styles.toggleChipText, winnerSeat === pl.seat && styles.toggleChipTextActive]}>
-                        {pl.name} {matchSession.dealerSeat === pl.seat ? '(莊)' : ''}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-              </View>
-
-              {handInput.winMethod === 'ron' && (
-                <View style={styles.controlGroup}>
-                  <Text style={styles.controlLabel}>出銃玩家</Text>
-                  <View style={styles.chipWrap}>
-                    {matchSession.players
-                      .filter((pl) => pl.seat !== winnerSeat)
-                      .map((pl) => (
-                        <Pressable
-                          key={`disc_${pl.seat}`}
-                          style={[styles.toggleChip, discarderSeat === pl.seat && styles.toggleChipCrimson]}
-                          onPress={() => setDiscarderSeat(pl.seat)}
-                        >
-                          <Text
-                            style={[
-                              styles.toggleChipText,
-                              discarderSeat === pl.seat && styles.toggleChipTextActive,
-                            ]}
-                          >
-                            {pl.name} {matchSession.dealerSeat === pl.seat ? '(莊)' : ''}
-                          </Text>
-                        </Pressable>
-                      ))}
-                  </View>
-                </View>
-              )}
-
-              <View style={styles.transferPreviewList}>
-                {liveTablePayout.transfers.map((tr, i) => (
-                  <Text key={i} style={styles.transferLine}>
-                    • {matchSession.players[tr.fromSeat].name} 付 {matchSession.players[tr.toSeat].name}：
-                    <Text style={{ color: THEME.gold, fontWeight: '800' }}> ${tr.amount} </Text>
-                    （{tr.note}）
-                  </Text>
-                ))}
-              </View>
-
-              <Pressable style={styles.primaryGoldBtn} onPress={handleSaveToMatch}>
-                <Text style={styles.primaryGoldBtnText}>
-                  記落今鋪對局戰績（實收 +${liveTablePayout.totalWinnerGain}）
-                </Text>
+              <Pressable
+                style={styles.saveModalBtn}
+                onPress={() => {
+                  if (editingPlayerSeat !== null) {
+                    updatePlayerName(editingPlayerSeat, tempPlayerName);
+                  }
+                  setEditingPlayerSeat(null);
+                }}
+              >
+                <Text style={styles.saveModalText}>儲存</Text>
               </Pressable>
-
-              {savedBanner ? (
-                <View style={styles.savedToast}>
-                  <Text style={styles.savedToastText}>{savedBanner}</Text>
-                </View>
-              ) : null}
             </View>
-          </>
-        ) : (
-          <Text style={styles.emptyCalcHint}>
-            組齊 17 張合法食糊牌面後，此處將自動列出所有 NEXUS 台牌番種明細及四家應付銀碼。
-          </Text>
-        )}
-      </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </ScrollView>
   );
 }
@@ -863,270 +1163,57 @@ const styles = StyleSheet.create({
   },
   content: {
     padding: 14,
-    paddingBottom: 36,
+    paddingBottom: 38,
     gap: 14,
   },
-  heroCard: {
-    backgroundColor: THEME.bgCard,
-    borderRadius: 14,
-    padding: 15,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
-    gap: 12,
-  },
-  heroTopRow: {
+  rowBetween: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 8,
+    flexWrap: 'wrap',
   },
-  heroEyebrow: {
+  scoreboardCard: {
+    backgroundColor: THEME.bgCard,
+    borderRadius: 15,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    gap: 11,
+  },
+  eyebrow: {
     fontSize: 11,
-    fontWeight: '700',
-    color: THEME.gold,
-    letterSpacing: 0.6,
-  },
-  heroStructure: {
-    fontSize: 17,
     fontWeight: '800',
+    color: THEME.gold,
+  },
+  sessionTitle: {
+    fontSize: 18,
+    fontWeight: '900',
     color: THEME.text,
     marginTop: 2,
   },
-  cameraShortcutBtn: {
-    backgroundColor: THEME.gold,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9,
-  },
-  cameraShortcutText: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: '#191306',
-  },
-  heroStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: THEME.bgInput,
-    borderRadius: 11,
-    paddingVertical: 12,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: THEME.border,
-  },
-  statBlock: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  statDivider: {
-    width: 1,
-    height: 32,
-    backgroundColor: THEME.border,
-  },
-  statValueGold: {
-    fontSize: 26,
-    fontWeight: '900',
-    color: THEME.gold,
-  },
-  statValue: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: THEME.text,
-  },
-  statValueJade: {
-    fontSize: 22,
-    fontWeight: '900',
-    color: '#4CE095',
-  },
-  statUnit: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: THEME.textMuted,
-    marginTop: 3,
-    textAlign: 'center',
-  },
-  incompleteBox: {
-    backgroundColor: THEME.bgInput,
-    borderRadius: 10,
-    padding: 11,
-    borderWidth: 1,
-    borderColor: THEME.border,
-  },
-  incompleteText: {
-    fontSize: 12,
-    color: THEME.textMuted,
-    lineHeight: 18,
-  },
-  panel: {
-    backgroundColor: THEME.bgElevated,
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: THEME.border,
-    gap: 11,
-  },
-  panelHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  panelTitle: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: THEME.text,
-  },
-  rowGap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  smallGhostBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
-    backgroundColor: THEME.bgCard,
-  },
-  smallGhostBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.text,
-  },
-  smallDangerBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    backgroundColor: THEME.crimsonSoft,
-    borderWidth: 1,
-    borderColor: 'rgba(223,74,74,0.45)',
-  },
-  smallDangerBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#FF9696',
-  },
-  emptyTray: {
-    paddingVertical: 18,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: THEME.bgInput,
-    alignItems: 'center',
-  },
-  emptyTrayText: {
-    fontSize: 12,
-    color: THEME.textMuted,
-    textAlign: 'center',
-  },
-  microHint: {
-    fontSize: 11,
-    color: THEME.textSubtle,
-  },
-  modeStrip: {
-    gap: 7,
-    paddingBottom: 2,
-  },
-  modeChip: {
-    paddingHorizontal: 12,
+  configPillBtn: {
+    paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 9,
     backgroundColor: THEME.bgInput,
     borderWidth: 1,
-    borderColor: THEME.border,
-  },
-  modeChipActive: {
-    backgroundColor: THEME.gold,
     borderColor: THEME.gold,
   },
-  modeChipText: {
+  configPillText: {
     fontSize: 12,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  modeChipTextActive: {
-    color: '#1A1305',
     fontWeight: '800',
-  },
-  modeHint: {
-    fontSize: 11,
     color: THEME.gold,
   },
-  keyboardGrid: {
-    gap: 10,
-  },
-  keyboardSection: {
-    gap: 8,
-  },
-  suitRowBlock: {
-    gap: 5,
-  },
-  suitHeading: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  tileWrapRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  controlGroup: {
-    gap: 6,
-  },
-  twoColRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
-  },
-  controlLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  chipWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 7,
-  },
-  toggleChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 8,
+  configDrawer: {
     backgroundColor: THEME.bgInput,
-    borderWidth: 1,
-    borderColor: THEME.border,
-  },
-  toggleChipActive: {
-    backgroundColor: THEME.jadeSoft,
-    borderColor: THEME.jade,
-  },
-  toggleChipCrimson: {
-    backgroundColor: THEME.crimsonSoft,
-    borderColor: THEME.crimson,
-  },
-  toggleChipText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  toggleChipTextActive: {
-    color: THEME.text,
-  },
-  advancedBox: {
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: THEME.border,
-    gap: 10,
-  },
-  moneyConfigBox: {
-    backgroundColor: THEME.bgInput,
-    borderRadius: 10,
+    borderRadius: 11,
     padding: 11,
     borderWidth: 1,
     borderColor: THEME.border,
     gap: 9,
   },
-  moneyInputsRow: {
+  moneyInputRow: {
     flexDirection: 'row',
     gap: 10,
   },
@@ -1134,26 +1221,26 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 4,
   },
-  moneyFieldLabel: {
+  smallLabel: {
     fontSize: 11,
     fontWeight: '700',
     color: THEME.textMuted,
   },
   moneyInput: {
     backgroundColor: THEME.bgElevated,
+    borderRadius: 8,
     borderWidth: 1,
     borderColor: THEME.borderStrong,
-    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 7,
     color: THEME.text,
     fontSize: 15,
     fontWeight: '800',
   },
-  presetRow: {
-    gap: 6,
+  presetStrip: {
+    gap: 7,
   },
-  presetPill: {
+  presetChip: {
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 7,
@@ -1161,117 +1248,675 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: THEME.border,
   },
-  presetPillActive: {
+  presetChipActive: {
     borderColor: THEME.gold,
     backgroundColor: THEME.goldSoft,
   },
-  presetPillText: {
+  presetChipText: {
     fontSize: 11,
     fontWeight: '700',
     color: THEME.textMuted,
   },
-  presetPillTextActive: {
+  presetChipTextActive: {
     color: THEME.gold,
   },
-  fanList: {
-    gap: 8,
-  },
-  fanRow: {
+  playerGrid: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    borderRadius: 9,
-    backgroundColor: THEME.bgCard,
+    flexWrap: 'wrap',
+    gap: 9,
+  },
+  playerCard: {
+    width: '48.4%',
+    backgroundColor: THEME.bgInput,
+    borderRadius: 12,
+    padding: 11,
     borderWidth: 1,
     borderColor: THEME.border,
-    gap: 10,
+    gap: 2,
   },
-  fanName: {
-    fontSize: 14,
+  playerCardDealer: {
+    borderColor: THEME.gold,
+    backgroundColor: 'rgba(224, 177, 83, 0.1)',
+  },
+  seatTag: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: THEME.textMuted,
+  },
+  dealerBadge: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: '#191306',
+    backgroundColor: THEME.gold,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 5,
+  },
+  playerName: {
+    fontSize: 16,
     fontWeight: '800',
     color: THEME.text,
-  },
-  fanReason: {
-    fontSize: 11,
-    color: THEME.textMuted,
     marginTop: 2,
   },
-  fanValueBadge: {
-    fontSize: 14,
+  playerBalance: {
+    fontSize: 21,
     fontWeight: '900',
-    color: THEME.gold,
   },
-  fanTotalRow: {
+  renameHint: {
+    fontSize: 10,
+    color: THEME.textSubtle,
+  },
+  tableActionBar: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: THEME.goldSoft,
-    borderWidth: 1,
-    borderColor: THEME.gold,
+    gap: 8,
   },
-  fanTotalLabel: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: THEME.text,
-  },
-  fanTotalValue: {
-    fontSize: 18,
-    fontWeight: '900',
-    color: THEME.gold,
-  },
-  recordMatchBox: {
-    marginTop: 6,
-    padding: 12,
-    borderRadius: 11,
+  tableUtilBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
     backgroundColor: THEME.bgInput,
     borderWidth: 1,
     borderColor: THEME.borderStrong,
-    gap: 10,
-  },
-  recordBoxTitle: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: THEME.gold,
-  },
-  transferPreviewList: {
-    gap: 4,
-  },
-  transferLine: {
-    fontSize: 12,
-    color: THEME.textMuted,
-  },
-  primaryGoldBtn: {
-    backgroundColor: THEME.gold,
-    paddingVertical: 12,
-    borderRadius: 10,
     alignItems: 'center',
   },
-  primaryGoldBtnText: {
-    fontSize: 14,
-    fontWeight: '900',
-    color: '#191306',
+  tableUtilText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.text,
   },
-  savedToast: {
+  toastBox: {
     padding: 9,
-    borderRadius: 8,
+    borderRadius: 9,
     backgroundColor: THEME.jadeSoft,
     borderWidth: 1,
     borderColor: THEME.jade,
     alignItems: 'center',
   },
-  savedToastText: {
+  toastText: {
     fontSize: 12,
     fontWeight: '800',
     color: '#6BF0AC',
   },
-  emptyCalcHint: {
+  panel: {
+    backgroundColor: THEME.bgElevated,
+    borderRadius: 15,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: THEME.border,
+    gap: 11,
+  },
+  panelTitle: {
+    fontSize: 15,
+    fontWeight: '900',
+    color: THEME.text,
+  },
+  manualCalcJumpBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: THEME.bgCard,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+  },
+  manualCalcJumpText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: THEME.gold,
+  },
+  segmentBar: {
+    flexDirection: 'row',
+    backgroundColor: THEME.bgInput,
+    borderRadius: 10,
+    padding: 3,
+    borderWidth: 1,
+    borderColor: THEME.border,
+  },
+  segmentBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  segmentBtnActive: {
+    backgroundColor: THEME.gold,
+  },
+  segmentText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: THEME.textMuted,
+  },
+  segmentTextActive: {
+    color: '#191306',
+  },
+  fieldGroup: {
+    gap: 6,
+  },
+  chipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  playerSelectChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: THEME.bgInput,
+    borderWidth: 1,
+    borderColor: THEME.border,
+  },
+  playerSelectChipActive: {
+    borderColor: THEME.gold,
+    backgroundColor: THEME.goldSoft,
+  },
+  discarderChipActive: {
+    borderColor: THEME.crimson,
+    backgroundColor: THEME.crimsonSoft,
+  },
+  playerSelectText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.text,
+  },
+  playerSelectTextActive: {
+    color: THEME.gold,
+    fontWeight: '900',
+  },
+  photoSection: {
+    gap: 11,
+  },
+  photoCaptureRow: {
+    flexDirection: 'row',
+    gap: 9,
+  },
+  cameraMainBtn: {
+    flex: 1.7,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    backgroundColor: THEME.bgCard,
+    borderRadius: 12,
+    padding: 13,
+    borderWidth: 1.5,
+    borderColor: THEME.gold,
+  },
+  camGlyphTile: {
+    width: 40,
+    height: 46,
+    borderRadius: 7,
+    backgroundColor: THEME.tileFace,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderBottomWidth: 3,
+    borderBottomColor: THEME.tileEdge,
+  },
+  camGlyphText: {
+    fontSize: 20,
+    fontWeight: '900',
+    color: THEME.glyphCrimson,
+  },
+  cameraMainTitle: {
+    fontSize: 15,
+    fontWeight: '900',
+    color: THEME.gold,
+  },
+  cameraMainSub: {
+    fontSize: 11,
+    color: THEME.textMuted,
+    marginTop: 2,
+  },
+  albumSubBtn: {
+    flex: 1,
+    backgroundColor: THEME.bgInput,
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  albumSubTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: THEME.text,
+  },
+  albumSubHint: {
+    fontSize: 10,
+    color: THEME.textMuted,
+  },
+  cameraBox: {
+    height: 250,
+    borderRadius: 12,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: THEME.gold,
+  },
+  cameraView: {
+    flex: 1,
+  },
+  cameraOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.3)',
+    justifyContent: 'space-between',
+    padding: 14,
+  },
+  alignmentFrame: {
+    marginTop: 18,
+    height: 100,
+    borderWidth: 2,
+    borderColor: THEME.gold,
+    borderStyle: 'dashed',
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(11,30,23,0.38)',
+  },
+  alignmentHint: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.text,
+  },
+  closeCamBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+  },
+  closeCamText: {
+    color: THEME.text,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  shutterBtn: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    borderWidth: 3,
+    borderColor: '#FFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  shutterInner: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: THEME.gold,
+  },
+  errorBox: {
+    padding: 10,
+    borderRadius: 9,
+    backgroundColor: THEME.crimsonSoft,
+    borderWidth: 1,
+    borderColor: THEME.crimson,
+  },
+  errorText: {
+    fontSize: 12,
+    color: '#FFB4B4',
+  },
+  simPill: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: THEME.bgInput,
+    borderWidth: 1,
+    borderColor: THEME.border,
+  },
+  simPillActive: {
+    borderColor: THEME.gold,
+    backgroundColor: THEME.goldSoft,
+  },
+  simPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: THEME.textMuted,
+  },
+  simPillTextActive: {
+    color: THEME.gold,
+  },
+  loadingBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    padding: 16,
+    borderRadius: 11,
+    backgroundColor: THEME.bgInput,
+  },
+  loadingText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.textMuted,
+  },
+  scanResultBox: {
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: THEME.bgInput,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    gap: 10,
+  },
+  scanResultHeading: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: THEME.gold,
+  },
+  confTag: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#6BF0AC',
+    backgroundColor: THEME.jadeSoft,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  uploadedPhoto: {
+    width: '100%',
+    height: 150,
+    borderRadius: 9,
+  },
+  smallToggle: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 7,
+    backgroundColor: THEME.bgElevated,
+    borderWidth: 1,
+    borderColor: THEME.border,
+  },
+  smallToggleActive: {
+    backgroundColor: THEME.jadeSoft,
+    borderColor: THEME.jade,
+  },
+  smallToggleGold: {
+    backgroundColor: THEME.goldSoft,
+    borderColor: THEME.gold,
+  },
+  smallToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.text,
+  },
+  replaceDrawer: {
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: THEME.bgElevated,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+    gap: 8,
+  },
+  replaceTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: THEME.text,
+  },
+  cancelReplaceText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.gold,
+  },
+  replaceGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  settlementSummary: {
+    padding: 12,
+    borderRadius: 11,
+    backgroundColor: THEME.bgCard,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+    gap: 9,
+  },
+  structureLabel: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: THEME.text,
+  },
+  bigGoldFan: {
+    fontSize: 15,
+    fontWeight: '900',
+    color: THEME.gold,
+  },
+  fanBadgePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: THEME.goldSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(224,177,83,0.4)',
+  },
+  fanBadgePillText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: THEME.gold,
+  },
+  transferLines: {
+    gap: 3,
+  },
+  transferText: {
+    fontSize: 12,
+    color: THEME.textMuted,
+  },
+  goldBold: {
+    color: THEME.gold,
+    fontWeight: '900',
+  },
+  confirmGoldBtn: {
+    backgroundColor: THEME.gold,
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  confirmGoldBtnText: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: '#191306',
+  },
+  subLinkBtn: {
+    alignItems: 'center',
+    paddingVertical: 4,
+  },
+  subLinkText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: THEME.gold,
+  },
+  invalidBox: {
+    padding: 10,
+    borderRadius: 9,
+    backgroundColor: THEME.crimsonSoft,
+    borderWidth: 1,
+    borderColor: THEME.crimson,
+    gap: 6,
+  },
+  invalidText: {
+    fontSize: 12,
+    color: '#FFB4B4',
+  },
+  quickSection: {
+    gap: 11,
+  },
+  quickInputsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  fanBigInput: {
+    backgroundColor: THEME.bgInput,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 18,
+    fontWeight: '900',
+    color: THEME.gold,
+  },
+  noteInput: {
+    backgroundColor: THEME.bgInput,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 13,
+    color: THEME.text,
+  },
+  clearQuickText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FF9696',
+  },
+  adderChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 7,
+    backgroundColor: THEME.bgInput,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+  },
+  adderChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: THEME.text,
+  },
+  instantGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  instantBtn: {
+    width: '48.4%',
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    gap: 2,
+  },
+  instantRewardBtn: {
+    backgroundColor: THEME.jadeSoft,
+    borderColor: THEME.jade,
+  },
+  instantPenaltyBtn: {
+    backgroundColor: THEME.crimsonSoft,
+    borderColor: THEME.crimson,
+  },
+  instantBtnTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: THEME.text,
+  },
+  instantBtnSub: {
+    fontSize: 11,
+    color: THEME.textMuted,
+  },
+  emptyFeedText: {
     fontSize: 12,
     color: THEME.textMuted,
     lineHeight: 18,
+  },
+  feedList: {
+    gap: 10,
+  },
+  feedCard: {
+    backgroundColor: THEME.bgInput,
+    borderRadius: 11,
+    padding: 11,
+    borderWidth: 1,
+    borderColor: THEME.border,
+    gap: 7,
+  },
+  feedTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: THEME.text,
+  },
+  feedTime: {
+    fontSize: 11,
+    color: THEME.textSubtle,
+  },
+  feedSubtitle: {
+    fontSize: 12,
+    color: THEME.gold,
+  },
+  feedSpectrumBox: {
+    backgroundColor: THEME.bgElevated,
+    borderRadius: 9,
+    padding: 8,
+    borderWidth: 1,
+    borderColor: THEME.border,
+    gap: 5,
+  },
+  reloadMiniBtn: {
+    alignSelf: 'flex-end',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: THEME.goldSoft,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+  },
+  reloadMiniText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: THEME.gold,
+  },
+  deltaBar: {
+    flexDirection: 'row',
+    backgroundColor: THEME.bgElevated,
+    borderRadius: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+  },
+  deltaCell: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  deltaName: {
+    fontSize: 11,
+    color: THEME.textMuted,
+  },
+  deltaVal: {
+    fontSize: 12,
+    fontWeight: '800',
+    marginTop: 1,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  modalBox: {
+    backgroundColor: THEME.bgElevated,
+    borderRadius: 14,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+    gap: 12,
+  },
+  modalInput: {
+    backgroundColor: THEME.bgInput,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 15,
+    color: THEME.text,
+  },
+  modalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+  },
+  saveModalBtn: {
+    backgroundColor: THEME.gold,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  saveModalText: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: '#191306',
   },
 });

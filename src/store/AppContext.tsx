@@ -18,6 +18,7 @@ import {
   PlayerSeat,
   ScoreResult,
   WindIndex,
+  WinMethod,
 } from '@/src/types/mahjong';
 
 const STORAGE_KEY_MATCH = '@mazoek/match_session_v1';
@@ -186,6 +187,13 @@ interface AppContextValue {
     discarderSeat?: PlayerSeat;
     customHand?: HandInput;
     customScore?: ScoreResult;
+  }) => void;
+  recordQuickFanWinToMatch: (params: {
+    winnerSeat: PlayerSeat;
+    winMethod: WinMethod;
+    discarderSeat?: PlayerSeat;
+    handFan: number;
+    note?: string;
   }) => void;
   recordInstantEventToMatch: (eventType: InstantEventType, actorSeat: PlayerSeat) => void;
   recordDrawRoundToMatch: () => void;
@@ -454,6 +462,95 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const recordQuickFanWinToMatch = useCallback(
+    (params: {
+      winnerSeat: PlayerSeat;
+      winMethod: WinMethod;
+      discarderSeat?: PlayerSeat;
+      handFan: number;
+      note?: string;
+    }) => {
+      const cleanFan = Math.max(0, Math.round(params.handFan));
+      const syntheticScore: ScoreResult = {
+        isValidWin: true,
+        structure: { kind: 'standard', label: '快速番數入數', melds: [] },
+        items: [
+          {
+            id: 'quick_fan',
+            name: params.note?.trim() || '牌面番數',
+            fan: cleanFan,
+            reason: '快速計分輸入',
+          },
+        ],
+        handFan: cleanFan,
+        dealerFan: 0,
+        totalFanWithDealer: cleanFan,
+      };
+
+      setMatchSession((prev) => {
+        const payout = calculateWinPayout({
+          config: prev.config,
+          score: syntheticScore,
+          winMethod: params.winMethod,
+          winnerSeat: params.winnerSeat,
+          discarderSeat: params.discarderSeat,
+          dealerSeat: prev.dealerSeat,
+          dealerStreak: prev.dealerStreak,
+        });
+
+        const nextPlayers = prev.players.map((p, i) => ({
+          ...p,
+          balance: p.balance + payout.deltas[i],
+        })) as MatchSession['players'];
+
+        const winnerName = prev.players[params.winnerSeat].name;
+        const discarderName =
+          params.discarderSeat !== undefined ? prev.players[params.discarderSeat].name : '';
+        const maxFanApplied = Math.max(...payout.transfers.map((t) => t.fanApplied), cleanFan);
+
+        const rec: MatchRoundRecord = {
+          id: `qrec_${Date.now()}`,
+          timestamp: Date.now(),
+          roundWind: prev.roundWind,
+          dealerSeat: prev.dealerSeat,
+          dealerStreak: prev.dealerStreak,
+          kind: 'win',
+          title:
+            params.winMethod === 'zimo'
+              ? `${winnerName} 自摸（最高 ${maxFanApplied} 番）`
+              : `${winnerName} 食 ${discarderName}（${maxFanApplied} 番）`,
+          subtitle: params.note?.trim()
+            ? `快速入數：${params.note.trim()}（牌面 ${cleanFan} 番）`
+            : `快速入數：牌面 ${cleanFan} 番`,
+          deltas: payout.deltas,
+        };
+
+        let nextDealer = prev.dealerSeat;
+        let nextStreak = prev.dealerStreak;
+        let nextRoundWind = prev.roundWind;
+        if (params.winnerSeat === prev.dealerSeat) {
+          nextStreak = prev.dealerStreak + 1;
+        } else {
+          nextStreak = 0;
+          nextDealer = (((prev.dealerSeat + 1) % 4) as PlayerSeat);
+          if (nextDealer === 0) {
+            nextRoundWind = ((prev.roundWind % 4) + 1) as WindIndex;
+          }
+        }
+
+        return {
+          ...prev,
+          players: nextPlayers,
+          dealerSeat: nextDealer,
+          dealerStreak: nextStreak,
+          roundWind: nextRoundWind,
+          records: [rec, ...prev.records],
+        };
+      });
+    },
+    []
+  );
+
   const value = useMemo<AppContextValue>(
     () => ({
       handInput,
@@ -467,6 +564,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       archivedSessions,
       updatePlayerName,
       recordWinningHandToMatch,
+      recordQuickFanWinToMatch,
       recordInstantEventToMatch,
       recordDrawRoundToMatch,
       undoLastMatchRecord,
@@ -482,6 +580,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updatePayoutConfig,
       updatePlayerName,
       recordWinningHandToMatch,
+      recordQuickFanWinToMatch,
       recordInstantEventToMatch,
       recordDrawRoundToMatch,
       undoLastMatchRecord,

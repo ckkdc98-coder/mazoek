@@ -1,197 +1,189 @@
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { HandSpectrumView } from '@/src/components/HandSpectrumView';
 import { WIND_LABELS } from '@/src/constants/tiles';
 import { THEME } from '@/src/constants/theme';
-import { INSTANT_EVENT_META } from '@/src/engine/payoutCalculator';
 import { useAppStore } from '@/src/store/AppContext';
-import { InstantEventType, MatchRoundRecord, PlayerSeat } from '@/src/types/mahjong';
+import { MatchRoundRecord, PlayerSeat } from '@/src/types/mahjong';
 
-const SEAT_WINDS = ['東位', '南位', '西位', '北位'];
-
-export default function MatchRecordsScreen() {
+export default function StatsAndSpectrumArchiveScreen() {
   const router = useRouter();
-  const {
-    matchSession,
-    archivedSessions,
-    setHandInput,
-    updatePlayerName,
-    recordInstantEventToMatch,
-    recordDrawRoundToMatch,
-    undoLastMatchRecord,
-    startNewMatchSession,
-  } = useAppStore();
+  const { matchSession, archivedSessions, setHandInput } = useAppStore();
+  const [filterKind, setFilterKind] = useState<'all' | 'spectrum'>('all');
 
-  const [instantActor, setInstantActor] = useState<PlayerSeat>(0);
-  const [onlySpectrums, setOnlySpectrums] = useState(false);
-  const [editingPlayerSeat, setEditingPlayerSeat] = useState<PlayerSeat | null>(null);
-  const [tempPlayerName, setTempPlayerName] = useState('');
+  // Compute rich per-player statistics across current match
+  const playerStats = useMemo(() => {
+    const stats = [0, 1, 2, 3].map((seat) => ({
+      seat: seat as PlayerSeat,
+      wins: 0,
+      zimos: 0,
+      discarded: 0,
+      instantsWon: 0,
+      instantsPenalized: 0,
+      maxFan: 0,
+    }));
 
-  const visibleRecords = onlySpectrums
-    ? matchSession.records.filter((r) => r.kind === 'win')
-    : matchSession.records;
+    for (const rec of matchSession.records) {
+      if (rec.kind === 'win') {
+        if (rec.handSnapshot) {
+          const w = rec.handSnapshot.winnerSeat;
+          stats[w].wins += 1;
+          if (rec.handSnapshot.handInput.winMethod === 'zimo') {
+            stats[w].zimos += 1;
+          } else if (rec.handSnapshot.discarderSeat !== undefined) {
+            stats[rec.handSnapshot.discarderSeat].discarded += 1;
+          }
+          const f = rec.handSnapshot.scoreResult.totalFanWithDealer;
+          if (f > stats[w].maxFan) stats[w].maxFan = f;
+        } else {
+          // Quick fan win record: infer winner & payer from deltas
+          const winnerIdx = rec.deltas.findIndex((d) => d > 0);
+          if (winnerIdx >= 0) {
+            stats[winnerIdx].wins += 1;
+            const payers = rec.deltas.filter((d) => d < 0).length;
+            if (payers >= 3) {
+              stats[winnerIdx].zimos += 1;
+            } else {
+              const discIdx = rec.deltas.findIndex((d) => d < 0);
+              if (discIdx >= 0) stats[discIdx].discarded += 1;
+            }
+          }
+        }
+      } else if (rec.kind === 'instant' && rec.instantSnapshot) {
+        const actor = rec.instantSnapshot.actorSeat;
+        if (rec.instantSnapshot.baseMultiplierPerOpponent > 0) {
+          stats[actor].instantsWon += 1;
+        } else {
+          stats[actor].instantsPenalized += 1;
+        }
+      }
+    }
+    return stats;
+  }, [matchSession.records]);
+
+  const topWinner = useMemo(() => {
+    const sorted = [...matchSession.players].sort((a, b) => b.balance - a.balance);
+    return sorted[0];
+  }, [matchSession.players]);
+
+  const visibleRecords = useMemo(() => {
+    if (filterKind === 'spectrum') {
+      return matchSession.records.filter((r) => Boolean(r.handSnapshot));
+    }
+    return matchSession.records;
+  }, [matchSession.records, filterKind]);
 
   const handleLoadRecordIntoCalculator = (rec: MatchRoundRecord) => {
     if (!rec.handSnapshot) return;
     setHandInput(JSON.parse(JSON.stringify(rec.handSnapshot.handInput)));
-    router.push('/(tabs)');
+    router.push('/(tabs)/calculator');
   };
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* 1. Table Header & 4-Player Live Scoreboard */}
-      <View style={styles.scoreboardCard}>
+      {/* 1. Match Overview & Big Winner Summary */}
+      <View style={styles.heroCard}>
         <View style={styles.rowBetween}>
           <View>
-            <Text style={styles.sessionTitle}>{matchSession.name}</Text>
-            <Text style={styles.sessionMeta}>
-              {WIND_LABELS[matchSession.roundWind]}風圈・${matchSession.config.baseAmount}底 / ${matchSession.config.fanAmount}番・莊番{' '}
-              {1 + 2 * matchSession.dealerStreak}番
+            <Text style={styles.eyebrow}>本場戰績統計總覽</Text>
+            <Text style={styles.heroTitle}>{matchSession.name}</Text>
+          </View>
+          <View style={styles.trophyBox}>
+            <Text style={styles.trophyLabel}>目前大贏家</Text>
+            <Text style={styles.trophyName}>
+              {topWinner.name} ({topWinner.balance >= 0 ? `+$${topWinner.balance}` : `-$${Math.abs(topWinner.balance)}`})
             </Text>
           </View>
-          <View style={styles.topActionRow}>
-            <Pressable style={styles.ghostSmallBtn} onPress={recordDrawRoundToMatch}>
-              <Text style={styles.ghostSmallText}>臭局連莊</Text>
-            </Pressable>
-            <Pressable
-              style={styles.ghostSmallBtn}
-              onPress={() => startNewMatchSession()}
-            >
-              <Text style={styles.ghostSmallText}>開新局</Text>
-            </Pressable>
-          </View>
         </View>
 
-        <View style={styles.playerGrid}>
-          {matchSession.players.map((pl) => {
-            const isDealer = matchSession.dealerSeat === pl.seat;
-            const balColor =
+        <View style={styles.statsTable}>
+          <View style={styles.statsHeaderRow}>
+            <Text style={[styles.statColPlayer, styles.statHeadText]}>玩家</Text>
+            <Text style={[styles.statColNum, styles.statHeadText]}>食糊</Text>
+            <Text style={[styles.statColNum, styles.statHeadText]}>自摸</Text>
+            <Text style={[styles.statColNum, styles.statHeadText]}>出銃</Text>
+            <Text style={[styles.statColNum, styles.statHeadText]}>最高番</Text>
+            <Text style={[styles.statColBal, styles.statHeadText]}>累計銀碼</Text>
+          </View>
+          {matchSession.players.map((pl, idx) => {
+            const st = playerStats[idx];
+            const balCol =
               pl.balance > 0 ? '#53E69D' : pl.balance < 0 ? '#FF8888' : THEME.text;
             return (
-              <Pressable
-                key={pl.seat}
-                style={[styles.playerCard, isDealer && styles.playerCardDealer]}
-                onPress={() => {
-                  setEditingPlayerSeat(pl.seat);
-                  setTempPlayerName(pl.name);
-                }}
-              >
-                <View style={styles.rowBetween}>
-                  <Text style={styles.seatTag}>{SEAT_WINDS[pl.seat]}</Text>
-                  {isDealer && (
-                    <Text style={styles.dealerBadge}>
-                      莊{matchSession.dealerStreak > 0 ? ` 連${matchSession.dealerStreak}` : ''}
-                    </Text>
-                  )}
-                </View>
-                <Text style={styles.playerName}>{pl.name}</Text>
-                <Text style={[styles.playerBalance, { color: balColor }]}>
+              <View key={pl.seat} style={styles.statsDataRow}>
+                <Text style={[styles.statColPlayer, styles.playerCellText]}>
+                  {pl.name}
+                </Text>
+                <Text style={[styles.statColNum, styles.numCellText]}>{st.wins}</Text>
+                <Text style={[styles.statColNum, styles.numCellText]}>{st.zimos}</Text>
+                <Text style={[styles.statColNum, styles.numCellText]}>
+                  {st.discarded}
+                </Text>
+                <Text style={[styles.statColNum, { color: THEME.gold, fontWeight: '800' }]}>
+                  {st.maxFan > 0 ? `${st.maxFan}番` : '—'}
+                </Text>
+                <Text style={[styles.statColBal, { color: balCol, fontWeight: '900' }]}>
                   {pl.balance >= 0 ? `+$${pl.balance}` : `-$${Math.abs(pl.balance)}`}
                 </Text>
-                <Text style={styles.editHint}>點擊改名</Text>
-              </Pressable>
+              </View>
             );
           })}
         </View>
       </View>
 
-      {/* 2. NEXUS Instant Base-Unit Bonuses & Penalties (暗槓 / 圍骰 / 追三 / 追四) */}
-      <View style={styles.panel}>
-        <Text style={styles.panelTitle}>NEXUS 即時底數獎罰（按每門 ${matchSession.config.baseAmount} 底計）</Text>
-        <View style={styles.actorRow}>
-          <Text style={styles.actorLabel}>當事玩家：</Text>
-          {matchSession.players.map((pl) => (
-            <Pressable
-              key={`act_${pl.seat}`}
-              style={[
-                styles.actorChip,
-                instantActor === pl.seat && styles.actorChipActive,
-              ]}
-              onPress={() => setInstantActor(pl.seat)}
-            >
-              <Text
-                style={[
-                  styles.actorChipText,
-                  instantActor === pl.seat && styles.actorChipTextActive,
-                ]}
-              >
-                {pl.name}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-
-        <View style={styles.instantBtnGrid}>
-          {(
-            [
-              'ankan',
-              'weisai',
-              'zhuisan',
-              'zhuisi_terminal',
-              'zhuisi_middle',
-            ] as InstantEventType[]
-          ).map((evKey) => {
-            const meta = INSTANT_EVENT_META[evKey];
-            const isReward = meta.signedBasePerOpponent > 0;
-            const totalEffect =
-              meta.signedBasePerOpponent * 3 * matchSession.config.baseAmount;
-            return (
-              <Pressable
-                key={evKey}
-                style={[
-                  styles.instantActionBtn,
-                  isReward ? styles.instantRewardBtn : styles.instantPenaltyBtn,
-                ]}
-                onPress={() => recordInstantEventToMatch(evKey, instantActor)}
-              >
-                <Text style={styles.instantBtnTitle}>{meta.title}</Text>
-                <Text style={styles.instantBtnSub}>
-                  {meta.ruleText}（{totalEffect >= 0 ? `+$${totalEffect}` : `-$${Math.abs(totalEffect)}`}）
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </View>
-
-      {/* 3. Round-by-Round Hand Spectrums (牌譜) & Transaction Log */}
+      {/* 2. Complete Saved Hand Spectrums (牌譜庫) & Round History */}
       <View style={styles.panel}>
         <View style={styles.rowBetween}>
           <Text style={styles.panelTitle}>
-            對局牌譜與流水（共 {matchSession.records.length} 筆）
+            對局牌譜與完整流水（{visibleRecords.length} 筆）
           </Text>
-          <View style={styles.topActionRow}>
+          <View style={styles.filterGroup}>
             <Pressable
-              style={[styles.filterBtn, onlySpectrums && styles.filterBtnActive]}
-              onPress={() => setOnlySpectrums((v) => !v)}
+              style={[
+                styles.filterBtn,
+                filterKind === 'all' && styles.filterBtnActive,
+              ]}
+              onPress={() => setFilterKind('all')}
             >
-              <Text style={[styles.filterBtnText, onlySpectrums && styles.filterBtnTextActive]}>
-                {onlySpectrums ? '顯示全部' : '只睇牌譜'}
+              <Text
+                style={[
+                  styles.filterText,
+                  filterKind === 'all' && styles.filterTextActive,
+                ]}
+              >
+                全部紀錄
               </Text>
             </Pressable>
-            {matchSession.records.length > 0 && (
-              <Pressable style={styles.undoBtn} onPress={undoLastMatchRecord}>
-                <Text style={styles.undoBtnText}>復原上筆</Text>
-              </Pressable>
-            )}
+            <Pressable
+              style={[
+                styles.filterBtn,
+                filterKind === 'spectrum' && styles.filterBtnActive,
+              ]}
+              onPress={() => setFilterKind('spectrum')}
+            >
+              <Text
+                style={[
+                  styles.filterText,
+                  filterKind === 'spectrum' && styles.filterTextActive,
+                ]}
+              >
+                17 張牌譜
+              </Text>
+            </Pressable>
           </View>
         </View>
 
         {visibleRecords.length === 0 ? (
-          <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>
-              尚無紀錄。可於「計番計錢」頁面食糊後一鍵儲存牌譜，或使用上方即時底數獎罰按鈕。
-            </Text>
-          </View>
+          <Text style={styles.emptyText}>
+            尚無符合條件的牌譜紀錄。於第一頁「開枱計分」使用影相自動計番或於「執牌計番」入數即可自動保存 17 張牌譜。
+          </Text>
         ) : (
           <View style={styles.recordList}>
             {visibleRecords.map((rec) => (
@@ -208,7 +200,6 @@ export default function MatchRecordsScreen() {
                 </View>
                 <Text style={styles.recordSubtitle}>{rec.subtitle}</Text>
 
-                {/* Saved 17-tile Mahjong Hand Spectrum */}
                 {rec.handSnapshot && (
                   <View style={styles.spectrumBox}>
                     <HandSpectrumView
@@ -222,12 +213,13 @@ export default function MatchRecordsScreen() {
                       style={styles.reloadSpectrumBtn}
                       onPress={() => handleLoadRecordIntoCalculator(rec)}
                     >
-                      <Text style={styles.reloadSpectrumText}>載入計番器重溫此牌譜 →</Text>
+                      <Text style={styles.reloadSpectrumText}>
+                        載入執牌器重溫複算 →
+                      </Text>
                     </Pressable>
                   </View>
                 )}
 
-                {/* 4-Player Money Deltas */}
                 <View style={styles.deltaRow}>
                   {matchSession.players.map((pl, idx) => {
                     const d = rec.deltas[idx];
@@ -249,10 +241,12 @@ export default function MatchRecordsScreen() {
         )}
       </View>
 
-      {/* Archived Sessions */}
+      {/* 3. Archived Past Match Sessions */}
       {archivedSessions.length > 0 && (
         <View style={styles.panel}>
-          <Text style={styles.panelTitle}>已封存歷史雀局（{archivedSessions.length} 場）</Text>
+          <Text style={styles.panelTitle}>
+            已封存歷史雀局（共 {archivedSessions.length} 場）
+          </Text>
           {archivedSessions.map((sess) => (
             <View key={sess.id} style={styles.archiveCard}>
               <Text style={styles.recordTitle}>
@@ -277,52 +271,6 @@ export default function MatchRecordsScreen() {
           ))}
         </View>
       )}
-
-      {/* Rename Player Modal */}
-      <Modal
-        visible={editingPlayerSeat !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setEditingPlayerSeat(null)}
-      >
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => setEditingPlayerSeat(null)}
-        >
-          <Pressable style={styles.modalBox} onPress={(e) => e.stopPropagation()}>
-            <Text style={styles.panelTitle}>
-              更改{editingPlayerSeat !== null ? SEAT_WINDS[editingPlayerSeat] : ''}玩家名稱
-            </Text>
-            <TextInput
-              style={styles.nameInput}
-              value={tempPlayerName}
-              onChangeText={setTempPlayerName}
-              placeholder="輸入玩家名稱"
-              placeholderTextColor={THEME.textSubtle}
-              autoFocus
-            />
-            <View style={styles.modalBtnRow}>
-              <Pressable
-                style={styles.ghostSmallBtn}
-                onPress={() => setEditingPlayerSeat(null)}
-              >
-                <Text style={styles.ghostSmallText}>取消</Text>
-              </Pressable>
-              <Pressable
-                style={styles.saveNameBtn}
-                onPress={() => {
-                  if (editingPlayerSeat !== null) {
-                    updatePlayerName(editingPlayerSeat, tempPlayerName);
-                  }
-                  setEditingPlayerSeat(null);
-                }}
-              >
-                <Text style={styles.saveNameBtnText}>儲存</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
     </ScrollView>
   );
 }
@@ -337,14 +285,6 @@ const styles = StyleSheet.create({
     paddingBottom: 36,
     gap: 14,
   },
-  scoreboardCard: {
-    backgroundColor: THEME.bgCard,
-    borderRadius: 14,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
-    gap: 12,
-  },
   rowBetween: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -352,80 +292,89 @@ const styles = StyleSheet.create({
     gap: 8,
     flexWrap: 'wrap',
   },
-  sessionTitle: {
-    fontSize: 17,
+  heroCard: {
+    backgroundColor: THEME.bgCard,
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: THEME.borderStrong,
+    gap: 12,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: THEME.gold,
+  },
+  heroTitle: {
+    fontSize: 18,
+    fontWeight: '900',
+    color: THEME.text,
+    marginTop: 2,
+  },
+  trophyBox: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 9,
+    backgroundColor: THEME.goldSoft,
+    borderWidth: 1,
+    borderColor: THEME.gold,
+    alignItems: 'flex-end',
+  },
+  trophyLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: THEME.gold,
+  },
+  trophyName: {
+    fontSize: 13,
     fontWeight: '900',
     color: THEME.text,
   },
-  sessionMeta: {
-    fontSize: 11,
-    color: THEME.gold,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  topActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
-  ghostSmallBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: THEME.bgInput,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
-  },
-  ghostSmallText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.text,
-  },
-  playerGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 9,
-  },
-  playerCard: {
-    width: '48.3%',
+  statsTable: {
     backgroundColor: THEME.bgInput,
     borderRadius: 11,
-    padding: 11,
+    padding: 10,
     borderWidth: 1,
     borderColor: THEME.border,
-    gap: 3,
+    gap: 6,
   },
-  playerCardDealer: {
-    borderColor: THEME.gold,
-    backgroundColor: 'rgba(224, 177, 83, 0.09)',
+  statsHeaderRow: {
+    flexDirection: 'row',
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: THEME.border,
   },
-  seatTag: {
+  statsDataRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 4,
+  },
+  statHeadText: {
     fontSize: 11,
     fontWeight: '700',
     color: THEME.textMuted,
   },
-  dealerBadge: {
-    fontSize: 10,
-    fontWeight: '900',
-    color: '#191306',
-    backgroundColor: THEME.gold,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: 5,
+  statColPlayer: {
+    flex: 1.3,
   },
-  playerName: {
-    fontSize: 16,
+  statColNum: {
+    flex: 0.85,
+    textAlign: 'center',
+    fontSize: 12,
+  },
+  statColBal: {
+    flex: 1.3,
+    textAlign: 'right',
+    fontSize: 13,
+  },
+  playerCellText: {
+    fontSize: 13,
     fontWeight: '800',
     color: THEME.text,
-    marginTop: 2,
   },
-  playerBalance: {
-    fontSize: 20,
-    fontWeight: '900',
-  },
-  editHint: {
-    fontSize: 10,
-    color: THEME.textSubtle,
+  numCellText: {
+    color: THEME.text,
+    fontWeight: '700',
   },
   panel: {
     backgroundColor: THEME.bgElevated,
@@ -440,105 +389,29 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: THEME.text,
   },
-  actorRow: {
+  filterGroup: {
     flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 7,
-  },
-  actorLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  actorChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: THEME.bgInput,
-    borderWidth: 1,
-    borderColor: THEME.border,
-  },
-  actorChipActive: {
-    borderColor: THEME.gold,
-    backgroundColor: THEME.goldSoft,
-  },
-  actorChipText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: THEME.textMuted,
-  },
-  actorChipTextActive: {
-    color: THEME.gold,
-    fontWeight: '800',
-  },
-  instantBtnGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  instantActionBtn: {
-    width: '48.5%',
-    paddingVertical: 9,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-    borderWidth: 1,
-    gap: 2,
-  },
-  instantRewardBtn: {
-    backgroundColor: THEME.jadeSoft,
-    borderColor: THEME.jade,
-  },
-  instantPenaltyBtn: {
-    backgroundColor: THEME.crimsonSoft,
-    borderColor: THEME.crimson,
-  },
-  instantBtnTitle: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: THEME.text,
-  },
-  instantBtnSub: {
-    fontSize: 11,
-    color: THEME.textMuted,
+    gap: 6,
   },
   filterBtn: {
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 7,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
     backgroundColor: THEME.bgInput,
+    borderWidth: 1,
+    borderColor: THEME.border,
   },
   filterBtnActive: {
     borderColor: THEME.gold,
     backgroundColor: THEME.goldSoft,
   },
-  filterBtnText: {
+  filterText: {
     fontSize: 11,
     fontWeight: '700',
     color: THEME.textMuted,
   },
-  filterBtnTextActive: {
+  filterTextActive: {
     color: THEME.gold,
-  },
-  undoBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 7,
-    backgroundColor: THEME.crimsonSoft,
-    borderWidth: 1,
-    borderColor: 'rgba(223,74,74,0.45)',
-  },
-  undoBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#FF9E9E',
-  },
-  emptyBox: {
-    padding: 18,
-    borderRadius: 10,
-    backgroundColor: THEME.bgInput,
   },
   emptyText: {
     fontSize: 12,
@@ -619,45 +492,5 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: THEME.border,
     gap: 8,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  modalBox: {
-    backgroundColor: THEME.bgElevated,
-    borderRadius: 14,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: THEME.gold,
-    gap: 12,
-  },
-  nameInput: {
-    backgroundColor: THEME.bgInput,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: THEME.borderStrong,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 15,
-    color: THEME.text,
-  },
-  modalBtnRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 9,
-  },
-  saveNameBtn: {
-    backgroundColor: THEME.gold,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 8,
-  },
-  saveNameBtnText: {
-    fontSize: 13,
-    fontWeight: '900',
-    color: '#191306',
   },
 });

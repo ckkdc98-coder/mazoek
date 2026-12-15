@@ -85,7 +85,7 @@ export default function EncyclopediaScreen() {
     if (!entry.example) return;
     loadExampleIntoCalculator(entry.example);
     setActiveEntry(null);
-    router.push('/(tabs)');
+    router.push('/(tabs)/calculator');
   };
 
   return (

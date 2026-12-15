@@ -45,17 +45,17 @@ export default function TabLayout() {
       <Tabs.Screen
         name="index"
         options={{
-          title: '計番計錢',
-          headerTitle: 'NEXUS 台牌計番計錢器',
-          tabBarIcon: ({ focused }) => <TileTabIcon glyph="算" focused={focused} />,
+          title: '開枱計分',
+          headerTitle: 'NEXUS 台牌計分系統・影相計番',
+          tabBarIcon: ({ focused }) => <TileTabIcon glyph="分" focused={focused} />,
         }}
       />
       <Tabs.Screen
-        name="scan"
+        name="calculator"
         options={{
-          title: '影相計番',
-          headerTitle: '影相自動執牌計番',
-          tabBarIcon: ({ focused }) => <TileTabIcon glyph="攝" focused={focused} />,
+          title: '執牌計番',
+          headerTitle: '17 張手動執牌計番計錢器',
+          tabBarIcon: ({ focused }) => <TileTabIcon glyph="算" focused={focused} />,
         }}
       />
       <Tabs.Screen
@@ -69,9 +69,9 @@ export default function TabLayout() {
       <Tabs.Screen
         name="records"
         options={{
-          title: '對局戰績',
-          headerTitle: '四家記分與對局牌譜紀錄',
-          tabBarIcon: ({ focused }) => <TileTabIcon glyph="局" focused={focused} />,
+          title: '戰績牌譜',
+          headerTitle: '四家數據統計與歷史牌譜庫',
+          tabBarIcon: ({ focused }) => <TileTabIcon glyph="錄" focused={focused} />,
         }}
       />
     </Tabs>
